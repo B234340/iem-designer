@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iem-designer"
+version = "0.1.0"
+description = "IEM (In-Ear Monitor) acoustic, crossover, and shell-template design tool"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "pyqtgraph>=0.13.7",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pydantic>=2.6",
+    "gmsh>=4.12",
+    "PyOpenGL>=3.1.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+iem-designer = "iem_designer.ui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

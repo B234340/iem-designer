@@ -1,0 +1,611 @@
+"""Precision 1D acoustic transmission-line (Zwikker-Kosten) and coupler solver.
+
+Includes:
+  - Exact Zwikker-Kosten visco-thermal boundary layer via Bessel functions J0, J1
+    (with smooth asymptotic switch for high shear number to prevent overflow).
+  - Temperature & barometric-pressure dependent air density, sound speed, and viscosity.
+  - Karal/Ingard step-discontinuity acoustic inertance between mismatched bore segments.
+  - Acoustic damper mesh resistance + minor reactive mesh inertance.
+  - IEC 60318-4 (IEC 711) / B&K 5128 multi-cavity coupler termination with insertion depth
+    and eartip seal leak modeling.
+  - True N-branch acoustic Y-junction solver capturing driver-to-driver acoustic loading.
+"""
+
+from collections import OrderedDict
+import threading
+from typing import Optional
+
+import numpy as np
+from scipy.special import jv
+
+_COUPLER_Y_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+_COUPLER_Y_CACHE_LOCK = threading.Lock()
+_MAX_COUPLER_CACHE = 128
+
+_BRANCH_ABCD_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
+_BRANCH_ABCD_CACHE_LOCK = threading.Lock()
+_MAX_BRANCH_CACHE = 512
+
+
+def _freq_cache_key(freqs: np.ndarray) -> tuple[int, float, float, float]:
+    n = int(freqs.shape[0])
+    if n == 0:
+        return (0, 0.0, 0.0, 0.0)
+    return (n, float(freqs[0]), float(freqs[n // 2]), float(freqs[-1]))
+
+from iem_designer.models.acoustic import (
+    AcousticPath,
+    CouplerSpec,
+    EnvironmentSpec,
+    HelmholtzNotchSpec,
+    SharedNozzleBore,
+    TubeSegment,
+    VentSpec,
+)
+
+from .native_accel import is_native_enabled, native_eval_branch_abcd, native_tube_abcd
+
+# Reference air constants (dry air, 23 °C, 101.325 kPa)
+RHO_AIR = 1.192  # kg/m^3
+C_SOUND = 345.0  # m/s
+PRANDTL = 0.71
+GAMMA = 1.4
+R_SPECIFIC_AIR = 287.058  # J/(kg*K)
+
+# IEC 60318-4 (711) reference ear simulator volumes
+IEC711_VOLUME_M3 = 1.26e-6
+
+# Knowles catalog acoustic ohm (CGS-like) -> MKS acoustic ohm (Pa*s/m^3)
+KNOWLES_TO_MKS = 1.0e5
+
+# Representative acoustic source output impedances (MKS acoustic Ohm)
+DEFAULT_DRIVER_Z_ACOUST_MKS = 1.2e8
+BA_DRIVER_Z_ACOUST_MKS = 4.0e8
+DD_DRIVER_Z_ACOUST_MKS = DEFAULT_DRIVER_Z_ACOUST_MKS
+
+ABCD = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def air_properties(env: Optional[EnvironmentSpec] = None) -> tuple[float, float, float]:
+    """Return `(rho [kg/m^3], c [m/s], mu [Pa*s])` for given ambient temperature & pressure."""
+    t_c = float(env.temperature_c) if env is not None else 23.0
+    p_kpa = float(env.pressure_kpa) if env is not None else 101.325
+    t_k = t_c + 273.15
+    p_pa = p_kpa * 1000.0
+
+    rho = p_pa / (R_SPECIFIC_AIR * t_k)
+    c = float(np.sqrt(GAMMA * R_SPECIFIC_AIR * t_k))
+    # Sutherland's law for dynamic viscosity of dry air
+    t0 = 291.15
+    mu0 = 1.827e-5
+    s_const = 120.0
+    mu = float(mu0 * ((t0 + s_const) / (t_k + s_const)) * ((t_k / t0) ** 1.5))
+    return float(rho), c, mu
+
+
+def _zk_viscous_factor(z: np.ndarray) -> np.ndarray:
+    """Compute Zwikker-Kosten factor `F(z) = 2 * J1(z) / (z * J0(z))` with overflow safety."""
+    abs_z = np.abs(z)
+    out = np.empty_like(z, dtype=np.complex128)
+    small = abs_z < 35.0
+    if np.any(small):
+        zs = z[small]
+        j0 = jv(0, zs)
+        j1 = jv(1, zs)
+        safe_denom = np.where(np.abs(zs * j0) > 1e-30, zs * j0, 1e-30 + 0j)
+        out[small] = 2.0 * j1 / safe_denom
+    if np.any(~small):
+        zl = z[~small]
+        # Large-|z| asymptotic expansion in the upper half-plane (Im(z) > 0):
+        # J1(z) / J0(z) -> +j  =>  2 * J1(z) / (z * J0(z)) -> 2j / z
+        sign = np.where(np.imag(zl) >= 0.0, 1j, -1j)
+        out[~small] = 2.0 * sign / zl
+    return out
+
+
+def _tube_abcd(
+    freqs: np.ndarray,
+    length_m: float,
+    radius_m: float,
+    rho: float = RHO_AIR,
+    c: float = C_SOUND,
+    mu: float = 1.827e-5,
+) -> ABCD:
+    """Return ABCD transfer matrix elements using exact Zwikker-Kosten cylindrical wave model."""
+    if is_native_enabled():
+        res = native_tube_abcd(freqs, length_m, radius_m, rho, c, mu)
+        if res is not None:
+            return res
+
+    omega = 2.0 * np.pi * freqs
+    area = np.pi * radius_m * radius_m
+
+    # Shear wavenumber s = r * sqrt(rho * omega / mu)
+    s_v = radius_m * np.sqrt(rho * omega / mu)
+    s_t = s_v * np.sqrt(PRANDTL)
+
+    # Complex radial wavenumbers in upper half-plane: k = sqrt(-j) * s / r
+    sqrt_neg_j = np.exp(-0.25j * np.pi)
+    z_v = sqrt_neg_j * s_v
+    z_t = sqrt_neg_j * s_t
+
+    f_v = _zk_viscous_factor(z_v)
+    f_t = _zk_viscous_factor(z_t)
+
+    # Series impedance per unit length & shunt admittance per unit length
+    denom_v = np.where(np.abs(1.0 - f_v) > 1e-12, 1.0 - f_v, 1e-12 + 0j)
+    z_per_m = (1j * omega * rho / area) / denom_v
+    y_per_m = (1j * omega * area / (rho * c * c)) * (1.0 + (GAMMA - 1.0) * f_t)
+
+    gamma_prop = np.sqrt(z_per_m * y_per_m)
+    z_char = np.sqrt(z_per_m / np.where(np.abs(y_per_m) > 1e-30, y_per_m, 1e-30 + 0j))
+
+    gl = gamma_prop * length_m
+    # Guard extreme attenuation args against cosh/sinh overflow
+    gl = np.complex128(np.clip(np.real(gl), -60.0, 60.0)) + 1j * np.imag(gl)
+
+    a = np.cosh(gl)
+    b = z_char * np.sinh(gl)
+    c_el = np.sinh(gl) / np.where(np.abs(z_char) > 1e-18, z_char, 1e-18 + 0j)
+    d = a
+    return a, b, c_el, d
+
+
+def _series_z_abcd(z: np.ndarray) -> ABCD:
+    ones = np.ones_like(z, dtype=np.complex128)
+    zeros = np.zeros_like(z, dtype=np.complex128)
+    return ones, z, zeros, ones
+
+
+def _step_discontinuity_abcd(freqs: np.ndarray, r1_m: float, r2_m: float, rho: float) -> ABCD:
+    """Karal/Ingard series acoustic inertance for a sudden diameter step between tubes."""
+    r_min = min(r1_m, r2_m)
+    r_max = max(r1_m, r2_m)
+    if r_max <= 1e-9 or abs(r_max - r_min) / r_max < 0.03:
+        ones = np.ones_like(freqs, dtype=np.complex128)
+        zeros = np.zeros_like(freqs, dtype=np.complex128)
+        return ones, zeros, zeros, ones
+    ratio = r_min / r_max
+    m_step = (8.0 * rho / (3.0 * np.pi * np.pi * r_min)) * (1.0 - ratio)
+    omega = 2.0 * np.pi * freqs
+    return _series_z_abcd(1j * omega * m_step)
+
+
+def _damper_abcd(freqs: np.ndarray, r_knowles: float, radius_m: float, rho: float) -> ABCD:
+    """Knowles acoustic damper: flow resistance plus small fine-mesh inertance."""
+    r_mks = float(r_knowles) * KNOWLES_TO_MKS
+    area = max(np.pi * radius_m * radius_m, 1e-9)
+    # Approximate woven-screen inertance (~20 um effective thickness factor)
+    m_mesh = rho * 2.5e-5 / area
+    omega = 2.0 * np.pi * freqs
+    z_d = r_mks + 1j * omega * m_mesh
+    return _series_z_abcd(z_d.astype(np.complex128))
+
+
+def _matmul_abcd(m1: ABCD, m2: ABCD) -> ABCD:
+    a1, b1, c1, d1 = m1
+    a2, b2, c2, d2 = m2
+    return (
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+    )
+
+
+def _helmholtz_shunt_abcd(
+    freqs: np.ndarray,
+    h_spec: HelmholtzNotchSpec,
+    rho: float,
+    c: float,
+) -> ABCD:
+    """Acoustic shunt ABCD matrix for a side-branch Helmholtz resonator notch."""
+    d_m = max(float(h_spec.neck_diameter_mm) * 1e-3, 0.2e-3)
+    l_eff_m = max(float(h_spec.neck_length_mm) * 1e-3 + 0.85 * d_m, 0.2e-3)
+    area_m2 = float(np.pi * (0.5 * d_m) ** 2)
+    v_m3 = max(float(h_spec.cavity_volume_mm3) * 1e-9, 1e-10)
+    m_h = (rho * l_eff_m) / area_m2
+    c_h = v_m3 / max(rho * c * c, 1e-6)
+    r_h = max(float(h_spec.damping_ohm), 0.0) * KNOWLES_TO_MKS
+    omega = 2.0 * np.pi * freqs
+    z_h = r_h + 1j * omega * m_h + 1.0 / (1j * omega * c_h)
+    y_h = 1.0 / np.where(np.abs(z_h) > 1e-12, z_h, 1e-12 + 0j)
+    ones = np.ones_like(y_h, dtype=np.complex128)
+    zeros = np.zeros_like(y_h, dtype=np.complex128)
+    return (ones, zeros, y_h.astype(np.complex128), ones)
+
+
+def _identity_abcd(n: int) -> ABCD:
+    return (
+        np.ones(n, dtype=np.complex128),
+        np.zeros(n, dtype=np.complex128),
+        np.zeros(n, dtype=np.complex128),
+        np.ones(n, dtype=np.complex128),
+    )
+
+
+def build_branch_abcd(
+    freqs: np.ndarray,
+    path: AcousticPath,
+    env: Optional[EnvironmentSpec] = None,
+) -> ABCD:
+    """Assemble exact Zwikker-Kosten ABCD matrix for a multi-segment bore + damper."""
+    rho, c, mu = air_properties(env)
+    hn = path.helmholtz_notch
+    cache_key = (
+        _freq_cache_key(freqs),
+        tuple((float(seg.length_mm), float(seg.inner_diameter_mm)) for seg in path.tubes),
+        float(path.damper_resistance_ohm),
+        float(path.damper_position_ratio),
+        bool(hn.enabled),
+        float(hn.neck_diameter_mm),
+        float(hn.neck_length_mm),
+        float(hn.cavity_volume_mm3),
+        float(hn.position_ratio),
+        float(hn.damping_ohm),
+        float(rho),
+        float(c),
+        float(mu),
+    )
+    with _BRANCH_ABCD_CACHE_LOCK:
+        cached = _BRANCH_ABCD_CACHE.get(cache_key)
+        if cached is not None:
+            _BRANCH_ABCD_CACHE.move_to_end(cache_key)
+            return cached
+
+    if is_native_enabled() and not hn.enabled:
+        seg_lens_m = np.array([float(seg.length_mm) * 1e-3 for seg in path.tubes], dtype=np.float64)
+        seg_rads_m = np.array([max(float(seg.inner_diameter_mm) * 0.5e-3, 0.1e-3) for seg in path.tubes], dtype=np.float64)
+        res = native_eval_branch_abcd(
+            freqs,
+            seg_lens_m,
+            seg_rads_m,
+            float(path.damper_resistance_ohm),
+            float(path.damper_position_ratio),
+            rho,
+            c,
+            mu,
+        )
+        if res is not None:
+            with _BRANCH_ABCD_CACHE_LOCK:
+                _BRANCH_ABCD_CACHE[cache_key] = res
+                if len(_BRANCH_ABCD_CACHE) > _MAX_BRANCH_CACHE:
+                    _BRANCH_ABCD_CACHE.popitem(last=False)
+            return res
+
+    n = freqs.shape[0]
+    m_total = _identity_abcd(n)
+
+    damper_inserted = float(path.damper_resistance_ohm) <= 0.0
+    hn_inserted = not hn.enabled
+    total_len_mm = sum(t.length_mm for t in path.tubes)
+    damper_target_mm = float(np.clip(path.damper_position_ratio, 0.0, 1.0)) * total_len_mm
+    hn_target_mm = float(np.clip(hn.position_ratio, 0.0, 1.0)) * total_len_mm
+    accumulated_mm = 0.0
+    prev_radius_m: Optional[float] = None
+
+    for seg in path.tubes:
+        seg_len_mm = float(seg.length_mm)
+        radius_m = max(float(seg.inner_diameter_mm) * 0.5e-3, 0.1e-3)
+
+        if prev_radius_m is not None:
+            m_total = _matmul_abcd(m_total, _step_discontinuity_abcd(freqs, prev_radius_m, radius_m, rho))
+
+        seg_start = accumulated_mm
+        seg_end = accumulated_mm + seg_len_mm
+
+        events: list[tuple[float, str]] = []
+        if not damper_inserted and seg_start <= damper_target_mm <= seg_end:
+            events.append((damper_target_mm, "damper"))
+        if not hn_inserted and seg_start <= hn_target_mm <= seg_end:
+            events.append((hn_target_mm, "hn"))
+
+        if events:
+            events.sort(key=lambda e: e[0])
+            cursor_mm = seg_start
+            for ev_pos_mm, ev_kind in events:
+                sub_mm = max(ev_pos_mm - cursor_mm, 0.0)
+                if sub_mm > 1e-4:
+                    m_total = _matmul_abcd(m_total, _tube_abcd(freqs, sub_mm * 1e-3, radius_m, rho, c, mu))
+                if ev_kind == "damper":
+                    m_total = _matmul_abcd(m_total, _damper_abcd(freqs, path.damper_resistance_ohm, radius_m, rho))
+                    damper_inserted = True
+                else:
+                    m_total = _matmul_abcd(m_total, _helmholtz_shunt_abcd(freqs, hn, rho, c))
+                    hn_inserted = True
+                cursor_mm = ev_pos_mm
+            tail_mm = max(seg_end - cursor_mm, 0.0)
+            if tail_mm > 1e-4:
+                m_total = _matmul_abcd(m_total, _tube_abcd(freqs, tail_mm * 1e-3, radius_m, rho, c, mu))
+        else:
+            m_total = _matmul_abcd(m_total, _tube_abcd(freqs, seg_len_mm * 1e-3, radius_m, rho, c, mu))
+
+        accumulated_mm = seg_end
+        prev_radius_m = radius_m
+
+    if not damper_inserted and float(path.damper_resistance_ohm) > 0.0:
+        ref_r = prev_radius_m if prev_radius_m is not None else 0.75e-3
+        m_total = _matmul_abcd(m_total, _damper_abcd(freqs, path.damper_resistance_ohm, ref_r, rho))
+
+    if not hn_inserted:
+        m_total = _matmul_abcd(m_total, _helmholtz_shunt_abcd(freqs, hn, rho, c))
+
+    with _BRANCH_ABCD_CACHE_LOCK:
+        _BRANCH_ABCD_CACHE[cache_key] = m_total
+        if len(_BRANCH_ABCD_CACHE) > _MAX_BRANCH_CACHE:
+            _BRANCH_ABCD_CACHE.popitem(last=False)
+    return m_total
+
+
+def coupler_load_admittance(
+    freqs: np.ndarray,
+    coupler: Optional[CouplerSpec] = None,
+    rho: float = RHO_AIR,
+    c: float = C_SOUND,
+    mu: float = 1.827e-5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(Y_load [m^3/(Pa*s)], H_canal_relative)` for the selected ear simulator."""
+    spec = coupler or CouplerSpec()
+    cache_key = (
+        _freq_cache_key(freqs),
+        spec.coupler_type,
+        float(spec.insertion_depth_mm),
+        float(spec.seal_leak_ratio),
+        float(rho),
+        float(c),
+        float(mu),
+    )
+    with _COUPLER_Y_CACHE_LOCK:
+        cached = _COUPLER_Y_CACHE.get(cache_key)
+        if cached is not None:
+            _COUPLER_Y_CACHE.move_to_end(cache_key)
+            return cached
+
+    omega = 2.0 * np.pi * freqs
+    bulk = rho * c * c
+
+    if spec.coupler_type == "simple":
+        c_vol = IEC711_VOLUME_M3 / bulk
+        y_term = 1j * omega * c_vol + 1.0 / 2.5e9
+        h_canal = np.ones_like(freqs, dtype=np.complex128)
+    else:
+        # Multi-cavity lumped model representing IEC 60318-4 (711) or B&K 5128 ear simulator
+        if spec.coupler_type == "bk5128":
+            v0 = 0.72e-6
+            v_ear = 0.58e-6
+            r_ear = 1.5e7
+            f1, q1, r1 = 3800.0, 1.15, 2.0e7
+            f2, q2, r2 = 10500.0, 1.05, 2.8e7
+            depth_mm = float(spec.insertion_depth_mm)
+        else:
+            v0 = 0.65e-6
+            v_ear = 0.61e-6
+            r_ear = 1.8e7
+            f1, q1, r1 = 4200.0, 1.25, 2.4e7
+            f2, q2, r2 = 11200.0, 1.15, 3.2e7
+            depth_mm = float(spec.insertion_depth_mm)
+            if spec.coupler_type == "iec711_shallow":
+                depth_mm = 14.0
+            elif spec.coupler_type == "iec711_deep":
+                depth_mm = 8.0
+
+        c0 = v0 / bulk
+        c_ear = v_ear / bulk
+        y_cav = 1j * omega * c0 + 1.0 / (r_ear + 1.0 / (1j * omega * c_ear))
+        # Add two damped Helmholtz auxiliary resonator branches
+        for fc, qc, rc in ((f1, q1, r1), (f2, q2, r2)):
+            wc = 2.0 * np.pi * fc
+            m_b = rc * qc / wc
+            c_b = 1.0 / (wc * wc * m_b)
+            z_b = rc + 1j * omega * m_b + 1.0 / (1j * omega * c_b)
+            y_cav = y_cav + 1.0 / z_b
+
+        # Residual ear-canal tube from nozzle tip to mic/eardrum
+        a_c, b_c, c_c, d_c = _tube_abcd(freqs, depth_mm * 1e-3, 3.75e-3, rho, c, mu)
+        denom_c = a_c + b_c * y_cav
+        safe_dc = np.where(np.abs(denom_c) > 1e-24, denom_c, 1e-24 + 0j)
+        y_term = (c_c + d_c * y_cav) / safe_dc
+        # Exact nozzle-tip-to-eardrum pressure transfer P_mic / P_tip = 1 / (A_c + B_c * Y_cav)
+        h_canal = 1.0 / safe_dc
+
+    # Eartip seal leak modeled as low-frequency parallel acoustic shunt (resistance + tiny mass)
+    leak = float(np.clip(spec.seal_leak_ratio, 0.0, 1.0))
+    if leak > 0.0:
+        r_leak_mks = (450.0 / leak) * KNOWLES_TO_MKS
+        m_leak = rho * 2.0e-3 / (np.pi * (0.6e-3 * leak) ** 2 + 1e-9)
+        y_leak = 1.0 / (r_leak_mks + 1j * omega * m_leak)
+        y_term = y_term + y_leak
+        # Approximate bass-leak attenuation relative to perfectly sealed state
+        z_leak_ratio = (1.0 / y_term) / np.where(
+            np.abs((1.0 / y_term) + 0.0) > 1e-24,
+            1.0 / np.where(np.abs(y_term - y_leak) > 1e-24, y_term - y_leak, 1e-24 + 0j),
+            1e-24 + 0j,
+        )
+        h_canal = h_canal * np.clip(np.abs(z_leak_ratio), 0.05, 1.2)
+
+    out = (
+        y_term.astype(np.complex128),
+        np.where(np.isfinite(h_canal), h_canal, 1.0 + 0j).astype(np.complex128),
+    )
+    with _COUPLER_Y_CACHE_LOCK:
+        _COUPLER_Y_CACHE[cache_key] = out
+        if len(_COUPLER_Y_CACHE) > _MAX_COUPLER_CACHE:
+            _COUPLER_Y_CACHE.popitem(last=False)
+    return out
+
+
+def _reference_spout_transfer(freqs: np.ndarray, z_src_mks: float) -> np.ndarray:
+    """Reference transfer of a bare datasheet spout (2 mm x 1.5 mm, no damper) into sealed IEC 711."""
+    rho_r, c_r, mu_r = air_properties(None)
+    ref_path = AcousticPath(
+        tubes=[TubeSegment(length_mm=2.0, inner_diameter_mm=1.5)],
+        damper_resistance_ohm=0.0,
+    )
+    a_r, b_r, c_r_el, d_r = build_branch_abcd(freqs, ref_path, env=None)
+    y_ref, h_canal_ref = coupler_load_admittance(
+        freqs, coupler=CouplerSpec(coupler_type="iec711_std"), rho=rho_r, c=c_r, mu=mu_r
+    )
+    denom_r = a_r + b_r * y_ref + float(z_src_mks) * (c_r_el + d_r * y_ref)
+    return (1.0 / np.where(np.abs(denom_r) > 1e-18, denom_r, 1e-18 + 0j)) * h_canal_ref
+
+
+def evaluate_acoustic_path(
+    freqs: np.ndarray,
+    path: AcousticPath,
+    coupler: Optional[CouplerSpec] = None,
+    env: Optional[EnvironmentSpec] = None,
+    driver_z_acoust_mks: Optional[float] = None,
+) -> np.ndarray:
+    """Compute reference-normalized complex acoustic pressure transfer H_acoust(f).
+
+    Models a finite driver acoustic output impedance `Z_src` (volume-velocity source for BA/EST)
+    normalized to a bare 2 mm datasheet spout into sealed IEC 60318-4 (711) at 23 °C.
+    """
+    freqs = np.asarray(freqs, dtype=float)
+    seal_leak = float(coupler.seal_leak_ratio) if coupler is not None else 0.0
+    if not path.tubes and path.damper_resistance_ohm <= 0.0 and seal_leak <= 0.0:
+        return np.ones_like(freqs, dtype=np.complex128)
+
+    z_src = float(driver_z_acoust_mks) if driver_z_acoust_mks is not None else BA_DRIVER_Z_ACOUST_MKS
+    rho, c, mu = air_properties(env)
+    a, b, c_el, d = build_branch_abcd(freqs, path, env=env)
+    y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
+
+    denom = a + b * y_load + z_src * (c_el + d * y_load)
+    h_full = (1.0 / np.where(np.abs(denom) > 1e-18, denom, 1e-18 + 0j)) * h_canal
+    h_ref = _reference_spout_transfer(freqs, z_src)
+    h_acoust = h_full / np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
+    return np.where(np.isfinite(h_acoust), h_acoust, 1.0 + 0j).astype(np.complex128)
+
+
+def solve_merged_junction(
+    freqs: np.ndarray,
+    branch_abcds: list[ABCD],
+    branch_pressures: list[np.ndarray],
+    shared_nozzle: SharedNozzleBore,
+    coupler: Optional[CouplerSpec] = None,
+    env: Optional[EnvironmentSpec] = None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """True N-branch acoustic Y-junction solver with shared exit nozzle and driver loading.
+
+    Computes each branch's Thévenin equivalent `(P_oc_i, Z_out_i)` looking back into the
+    driver + tube, solves the exact pressure at the merge node loaded by the shared nozzle
+    and ear simulator, and returns `(total_eardrum_pressure, per_branch_contributions)`.
+    """
+    rho, c, mu = air_properties(env)
+    y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
+
+    if shared_nozzle.enabled:
+        s_path = AcousticPath(
+            tubes=[TubeSegment(length_mm=shared_nozzle.length_mm, inner_diameter_mm=shared_nozzle.inner_diameter_mm)],
+            damper_name="Shared",
+            damper_resistance_ohm=float(shared_nozzle.damper_resistance_ohm),
+            damper_position_ratio=0.5,
+        )
+        as_, bs_, cs_, ds_ = build_branch_abcd(freqs, s_path, env=env)
+    else:
+        as_, bs_, cs_, ds_ = _identity_abcd(freqs.shape[0])
+
+    # Input admittance of shared nozzle + coupler load
+    denom_s = as_ + bs_ * y_load
+    y_nozzle_in = (cs_ + ds_ * y_load) / np.where(np.abs(denom_s) > 1e-24, denom_s, 1e-24 + 0j)
+    h_nozzle_fwd = (1.0 / np.where(np.abs(denom_s) > 1e-24, denom_s, 1e-24 + 0j)) * h_canal
+
+    # Sum Norton equivalents from all branches: I_sc_i = P_oc_i / Z_out_i
+    z_src = DEFAULT_DRIVER_Z_ACOUST_MKS
+    h_ref = _reference_spout_transfer(freqs, z_src)
+    safe_h_ref = np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
+    y_sum = y_nozzle_in.copy()
+    branch_admittances: list[np.ndarray] = []
+    branch_p_oc: list[np.ndarray] = []
+    for (ai, bi, ci, di), p_i in zip(branch_abcds, branch_pressures):
+        z_out_i = (di * z_src + bi) / np.where(np.abs(ci * z_src + ai) > 1e-24, ci * z_src + ai, 1e-24 + 0j)
+        y_out_i = 1.0 / np.where(np.abs(z_out_i) > 1e-18, z_out_i, 1e-18 + 0j)
+        p_oc_i = p_i / np.where(np.abs(ai + ci * z_src) > 1e-24, ai + ci * z_src, 1e-24 + 0j)
+        branch_admittances.append(y_out_i)
+        branch_p_oc.append(p_oc_i)
+        y_sum = y_sum + y_out_i
+
+    safe_y_sum = np.where(np.abs(y_sum) > 1e-24, y_sum, 1e-24 + 0j)
+    contributions: list[np.ndarray] = []
+    p_total = np.zeros_like(freqs, dtype=np.complex128)
+    for y_out_i, p_oc_i in zip(branch_admittances, branch_p_oc):
+        p_merge_i = (p_oc_i * y_out_i) / safe_y_sum
+        p_ear_i = (p_merge_i * h_nozzle_fwd) / safe_h_ref
+        p_ear_i = np.where(np.isfinite(p_ear_i), p_ear_i, 0.0 + 0j)
+        contributions.append(p_ear_i)
+        p_total = p_total + p_ear_i
+
+    return p_total, contributions
+
+
+def vent_helmholtz_hz(vent: VentSpec, env: Optional[EnvironmentSpec] = None) -> float:
+    """Compute Helmholtz resonance frequency [Hz] for a vent + cavity pair."""
+    rho, c, _ = air_properties(env)
+    radius_m = max(float(vent.vent_diameter_mm) * 0.5e-3, 0.05e-3)
+    area = np.pi * radius_m * radius_m
+    length_eff = max(float(vent.vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * radius_m
+    vol_m3 = max(float(vent.cavity_volume_mm3) * 1e-9, 1e-9)
+
+    m_a = rho * length_eff / area
+    c_a = vol_m3 / (rho * c * c)
+    return float(1.0 / (2.0 * np.pi * np.sqrt(m_a * c_a)))
+
+
+def evaluate_vent_transfer(
+    freqs: np.ndarray,
+    vent: VentSpec,
+    env: Optional[EnvironmentSpec] = None,
+) -> np.ndarray:
+    """Compute relative complex transfer function of a front or back acoustic vent."""
+    freqs = np.asarray(freqs, dtype=float)
+    if not vent.enabled:
+        return np.ones_like(freqs, dtype=np.complex128)
+
+    rho, c, _ = air_properties(env)
+    omega = 2.0 * np.pi * freqs
+    radius_m = max(float(vent.vent_diameter_mm) * 0.5e-3, 0.05e-3)
+    area = np.pi * radius_m * radius_m
+    length_eff = max(float(vent.vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * radius_m
+    vol_m3 = max(float(vent.cavity_volume_mm3) * 1e-9, 1e-9)
+
+    m_a = rho * length_eff / area
+    c_a = vol_m3 / (rho * c * c)
+    r_a = max(float(vent.damping_ohm), 10.0) * KNOWLES_TO_MKS
+    f_h = 1.0 / (2.0 * np.pi * np.sqrt(m_a * c_a))
+
+    if vent.vent_type == "back":
+        ratio = freqs / max(f_h, 1.0)
+        q_raw = np.sqrt(m_a / c_a) / r_a
+        q_eff = float(np.clip(q_raw * 0.35 + 0.65, 0.7, 2.2))
+        s = 1j * ratio
+        h_port = 1.0 + 0.55 * ((s / q_eff) / (s * s + s / q_eff + 1.0))
+        return np.where(np.isfinite(h_port), h_port, 1.0 + 0j).astype(np.complex128)
+
+    z_vent = r_a + 1j * omega * m_a
+    z_cav = 1.0 / (1j * omega * c_a)
+    h_leak = z_vent / np.where(np.abs(z_vent + z_cav * 0.25) > 1e-18, z_vent + z_cav * 0.25, 1e-18 + 0j)
+    return np.where(np.isfinite(h_leak), h_leak, 1.0 + 0j).astype(np.complex128)
+
+
+def evaluate_shared_nozzle_transfer(
+    freqs: np.ndarray,
+    nozzle: SharedNozzleBore,
+    branch_count: int = 1,
+    coupler: Optional[CouplerSpec] = None,
+    env: Optional[EnvironmentSpec] = None,
+) -> np.ndarray:
+    """Compute transfer function for a shared Y-merged exit nozzle bore."""
+    freqs = np.asarray(freqs, dtype=float)
+    if not nozzle.enabled:
+        return np.ones_like(freqs, dtype=np.complex128)
+
+    scale = max(float(branch_count), 1.0)
+    eff_path = AcousticPath(
+        tubes=[TubeSegment(length_mm=nozzle.length_mm, inner_diameter_mm=nozzle.inner_diameter_mm)],
+        damper_name="Shared",
+        damper_resistance_ohm=float(nozzle.damper_resistance_ohm) / np.sqrt(scale),
+        damper_position_ratio=0.5,
+    )
+    h_shared = evaluate_acoustic_path(freqs, eff_path, coupler=coupler, env=env)
+    return np.where(np.isfinite(h_shared), h_shared, 1.0 + 0j).astype(np.complex128)

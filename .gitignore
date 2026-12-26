@@ -1,0 +1,33 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test & runtime caches
+.pytest_cache/
+pytest-of-*/
+iem_designer_mesh_cache/
+.zig_cache/
+native/.zig_cache/
+
+# Generated audio outputs
+iem_audition*.wav
+*.wav
+
+# Compiled native binaries / intermediates
+*.dll
+*.so
+*.dylib
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
