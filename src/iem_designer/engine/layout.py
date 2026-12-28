@@ -1971,21 +1971,40 @@ def estimate_internal_cavity_volume_mm3(
     shell_summary: Optional[dict] = None,
 ) -> float:
     """Estimate remaining free air cavity volume [mm^3] after subtracting drivers and bores."""
-    if shell_summary and "dimensions_mm" in shell_summary:
-        dx, dy, dz = [float(v) for v in shell_summary["dimensions_mm"]]
-        # Organic IEM shell fills ~35% of its outer AABB with usable internal cavity
-        gross_cavity = dx * dy * dz * 0.35
-    else:
-        gross_cavity = 1800.0
+    gross_cavity = 1800.0
+    if shell_summary:
+        raw_v = shell_summary.get("mesh_vertices")
+        raw_f = shell_summary.get("mesh_faces")
+        if raw_v is not None and raw_f is not None and len(raw_f) > 0:
+            v = np.asarray(raw_v, dtype=np.float64)
+            f = np.asarray(raw_f, dtype=np.int64)
+            v0 = v[f[:, 0]]
+            v1 = v[f[:, 1]]
+            v2 = v[f[:, 2]]
+            vol_outer = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))) / 6.0
+            if np.isfinite(vol_outer) and vol_outer > 50.0:
+                gross_cavity = vol_outer * 0.62
+        elif "dimensions_mm" in shell_summary:
+            dx, dy, dz = [float(v) for v in shell_summary["dimensions_mm"]]
+            # Organic IEM shell fills ~35% of its outer AABB with usable internal cavity
+            gross_cavity = dx * dy * dz * 0.35
 
     used = 0.0
     for ch in project.channels:
         if not ch.enabled:
             continue
-        used += ch.driver.pkg_length_mm * ch.driver.pkg_width_mm * ch.driver.pkg_height_mm
+        if ch.driver.driver_type.value == "DD":
+            r_drv = 0.5 * float(ch.driver.pkg_length_mm)
+            used += float(np.pi * r_drv * r_drv * float(ch.driver.pkg_height_mm))
+        else:
+            used += (
+                float(ch.driver.pkg_length_mm)
+                * float(ch.driver.pkg_width_mm)
+                * float(ch.driver.pkg_height_mm)
+            )
         for seg in ch.acoustic.tubes:
-            r = seg.inner_diameter_mm * 0.5
-            used += float(np.pi * r * r * seg.length_mm)
+            r_outer = float(seg.inner_diameter_mm) * 0.5 + 0.35
+            used += float(np.pi * r_outer * r_outer * float(seg.length_mm))
 
     return round(max(gross_cavity - used, 30.0), 1)
 

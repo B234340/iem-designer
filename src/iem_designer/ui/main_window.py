@@ -127,7 +127,10 @@ class MainWindow(QMainWindow):
 
         # Right Dock: Context Inspector Tabs (HIDDEN at startup to stay clean like Fusion!)
         self.tabs = QTabWidget()
-        self.driver_editor = DriverEditorWidget(self.project)
+        self.driver_editor = DriverEditorWidget(
+            self.project,
+            get_shell_summary=lambda: self.shell_panel._shell_summary,
+        )
         self.measurement_panel = MeasurementPanel(
             self.project,
             get_shell_summary=lambda: self.shell_panel._shell_summary,

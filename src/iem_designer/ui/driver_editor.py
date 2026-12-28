@@ -1,6 +1,6 @@
 """Driver, custom FR/Z, RLC/Zobel/Notch crossover, and multi-segment bore editor widget."""
 
-from typing import Optional
+from typing import Callable, Optional
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, Signal
@@ -31,10 +31,12 @@ from iem_designer.data import (
     get_driver_preset,
     list_driver_preset_names,
 )
-from iem_designer.engine.acoustics import C_SOUND, vent_helmholtz_hz
+from iem_designer.engine.acoustics import C_SOUND, dd_cavity_summary, vent_helmholtz_hz
+from iem_designer.engine.layout import estimate_internal_cavity_volume_mm3
 from iem_designer.models import (
     AcousticPath,
     CrossoverNetwork,
+    DDCavitySpec,
     DriverChannel,
     DriverPlacement,
     IEMProject,
@@ -68,9 +70,15 @@ class DriverEditorWidget(QWidget):
 
     project_changed = Signal()
 
-    def __init__(self, project: IEMProject, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        project: IEMProject,
+        parent: Optional[QWidget] = None,
+        get_shell_summary: Optional[Callable[[], Optional[dict]]] = None,
+    ):
         super().__init__(parent)
         self._project = project
+        self._get_shell_summary = get_shell_summary
         self._updating = False
 
         outer = QVBoxLayout(self)
@@ -285,6 +293,68 @@ class DriverEditorWidget(QWidget):
         adv_acoust_wrap = QWidget()
         adv_acoust_lay = QVBoxLayout(adv_acoust_wrap)
         adv_acoust_lay.setContentsMargins(0, 0, 0, 0)
+
+        # DD Dual-Cavity Coupled Acoustic Model group
+        dd_group = QGroupBox("DD シェル内音響キャビティ (前後室・ベント・背面紙)")
+        dd_form = QFormLayout(dd_group)
+        self.chk_dd_cav_enabled = QCheckBox("DD デュアルキャビティを有効化")
+        self.spin_dd_back_vol = _make_spin(20.0, 3000.0, 10.0, 1, " mm³")
+        self.btn_dd_sync_shell_vol = QPushButton("3Dシェル容積を反映")
+        self.btn_dd_sync_shell_vol.clicked.connect(self._sync_dd_back_volume_from_shell)
+        dd_bv_row = QHBoxLayout()
+        dd_bv_row.addWidget(self.spin_dd_back_vol, stretch=1)
+        dd_bv_row.addWidget(self.btn_dd_sync_shell_vol)
+
+        self.chk_dd_back_vent = QCheckBox("リアベント有効")
+        self.spin_dd_bv_d = _make_spin(0.1, 3.0, 0.05, 2, " mm")
+        self.spin_dd_bv_l = _make_spin(0.2, 10.0, 0.1, 1, " mm")
+        self.spin_dd_bv_r = _make_spin(0.0, 5000.0, 50.0, 0, " Ωa")
+        self.spin_dd_rear_paper = _make_spin(0.0, 5000.0, 50.0, 0, " Ωa")
+        self.spin_dd_absorber = _make_spin(0.0, 100.0, 5.0, 0, " %")
+
+        self.spin_dd_front_vol = _make_spin(5.0, 300.0, 5.0, 1, " mm³")
+        self.chk_dd_front_vent = QCheckBox("フロントベント有効")
+        self.spin_dd_fv_d = _make_spin(0.1, 2.5, 0.05, 2, " mm")
+        self.spin_dd_fv_l = _make_spin(0.2, 8.0, 0.1, 1, " mm")
+        self.spin_dd_fv_r = _make_spin(0.0, 5000.0, 50.0, 0, " Ωa")
+        self.lbl_dd_cav_info = QLabel("リア fH: — Hz / フロント fH: — Hz / 実効リア容積: — mm³")
+        self.lbl_dd_cav_info.setWordWrap(True)
+
+        for w in (
+            self.chk_dd_cav_enabled,
+            self.spin_dd_back_vol,
+            self.chk_dd_back_vent,
+            self.spin_dd_bv_d,
+            self.spin_dd_bv_l,
+            self.spin_dd_bv_r,
+            self.spin_dd_rear_paper,
+            self.spin_dd_absorber,
+            self.spin_dd_front_vol,
+            self.chk_dd_front_vent,
+            self.spin_dd_fv_d,
+            self.spin_dd_fv_l,
+            self.spin_dd_fv_r,
+        ):
+            if hasattr(w, "stateChanged"):
+                w.stateChanged.connect(self._apply_edits)
+            else:
+                w.valueChanged.connect(self._apply_edits)
+
+        dd_form.addRow(self.chk_dd_cav_enabled)
+        dd_form.addRow("リア容積:", dd_bv_row)
+        dd_form.addRow(self.chk_dd_back_vent)
+        dd_form.addRow("リアベント径:", self.spin_dd_bv_d)
+        dd_form.addRow("リアベント長:", self.spin_dd_bv_l)
+        dd_form.addRow("リアメッシュ抵抗:", self.spin_dd_bv_r)
+        dd_form.addRow("背面チューニング紙:", self.spin_dd_rear_paper)
+        dd_form.addRow("吸音材充填率:", self.spin_dd_absorber)
+        dd_form.addRow("フロント容積:", self.spin_dd_front_vol)
+        dd_form.addRow(self.chk_dd_front_vent)
+        dd_form.addRow("フロントベント径:", self.spin_dd_fv_d)
+        dd_form.addRow("フロントベント長:", self.spin_dd_fv_l)
+        dd_form.addRow("フロントメッシュ抵抗:", self.spin_dd_fv_r)
+        dd_form.addRow("キャビティ指標:", self.lbl_dd_cav_info)
+        adv_acoust_lay.addWidget(dd_group)
 
         # Front / Back Vent (Helmholtz) group
         vent_group = QGroupBox("Vent & Helmholtz Resonator (Front / Back)")
@@ -549,6 +619,21 @@ class DriverEditorWidget(QWidget):
             self.spin_vent_vol.setValue(v.cavity_volume_mm3)
             self.spin_vent_r.setValue(v.damping_ohm)
             self.lbl_vent_fh.setText(f"{vent_helmholtz_hz(v):.0f} Hz")
+            dc = ac.dd_cavity
+            self.chk_dd_cav_enabled.setChecked(dc.enabled)
+            self.spin_dd_back_vol.setValue(dc.back_volume_mm3)
+            self.chk_dd_back_vent.setChecked(dc.back_vent_enabled)
+            self.spin_dd_bv_d.setValue(dc.back_vent_diameter_mm)
+            self.spin_dd_bv_l.setValue(dc.back_vent_length_mm)
+            self.spin_dd_bv_r.setValue(dc.back_vent_damping_ohm)
+            self.spin_dd_rear_paper.setValue(dc.rear_tuning_paper_ohm)
+            self.spin_dd_absorber.setValue(dc.absorber_fill_ratio * 100.0)
+            self.spin_dd_front_vol.setValue(dc.front_volume_mm3)
+            self.chk_dd_front_vent.setChecked(dc.front_vent_enabled)
+            self.spin_dd_fv_d.setValue(dc.front_vent_diameter_mm)
+            self.spin_dd_fv_l.setValue(dc.front_vent_length_mm)
+            self.spin_dd_fv_r.setValue(dc.front_vent_damping_ohm)
+            self._update_dd_cavity_info(dc)
             self._updating = False
             self._refresh_tube_list(ch, select_row=0)
             return
@@ -705,6 +790,19 @@ class DriverEditorWidget(QWidget):
         )
         self.project_changed.emit()
 
+    def _update_dd_cavity_info(self, dc: DDCavitySpec) -> None:
+        info = dd_cavity_summary(dc, env=self._project.environment)
+        r_txt = f"{info['f_rear_vent_hz']:.0f} Hz" if info["f_rear_vent_hz"] > 0 else "密閉"
+        f_txt = f"{info['f_front_vent_hz']:.0f} Hz" if info["f_front_vent_hz"] > 0 else "密閉"
+        self.lbl_dd_cav_info.setText(
+            f"リア fH: {r_txt} / フロント fH: {f_txt} / 実効リア容積: {info['eff_back_volume_mm3']:.1f} mm³"
+        )
+
+    def _sync_dd_back_volume_from_shell(self) -> None:
+        shell_summary = self._get_shell_summary() if self._get_shell_summary is not None else None
+        vol = estimate_internal_cavity_volume_mm3(self._project, shell_summary)
+        self.spin_dd_back_vol.setValue(min(max(float(vol), 20.0), 3000.0))
+
     def _apply_edits(self) -> None:
         if self._updating:
             return
@@ -744,12 +842,31 @@ class DriverEditorWidget(QWidget):
             damping_ohm=float(self.spin_vent_r.value()),
         )
         self.lbl_vent_fh.setText(f"{vent_helmholtz_hz(vent):.0f} Hz")
+        dd_cav = DDCavitySpec(
+            enabled=self.chk_dd_cav_enabled.isChecked(),
+            front_volume_mm3=float(self.spin_dd_front_vol.value()),
+            front_vent_enabled=self.chk_dd_front_vent.isChecked(),
+            front_vent_diameter_mm=float(self.spin_dd_fv_d.value()),
+            front_vent_length_mm=float(self.spin_dd_fv_l.value()),
+            front_vent_damping_ohm=float(self.spin_dd_fv_r.value()),
+            back_volume_mm3=float(self.spin_dd_back_vol.value()),
+            back_vent_enabled=self.chk_dd_back_vent.isChecked(),
+            back_vent_diameter_mm=float(self.spin_dd_bv_d.value()),
+            back_vent_length_mm=float(self.spin_dd_bv_l.value()),
+            back_vent_damping_ohm=float(self.spin_dd_bv_r.value()),
+            rear_tuning_paper_ohm=float(self.spin_dd_rear_paper.value()),
+            absorber_fill_ratio=float(self.spin_dd_absorber.value()) / 100.0,
+            diaphragm_diameter_mm=ch.acoustic.dd_cavity.diaphragm_diameter_mm,
+        )
+        self._update_dd_cavity_info(dd_cav)
         ch.acoustic = AcousticPath(
             tubes=ch.acoustic.tubes,
             damper_name=self.combo_damper.currentText(),
             damper_resistance_ohm=float(self.spin_damper_r.value()),
             damper_position_ratio=float(self.spin_damper_pos.value()),
             vent=vent,
+            dd_cavity=dd_cav,
+            helmholtz_notch=ch.acoustic.helmholtz_notch,
             merge_group=self.combo_merge.currentText(),
         )
 

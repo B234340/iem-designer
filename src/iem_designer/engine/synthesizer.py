@@ -23,6 +23,7 @@ from .acoustics import (
     DD_DRIVER_Z_ACOUST_MKS,
     build_branch_abcd,
     evaluate_acoustic_path,
+    evaluate_dd_cavity_coupling,
     evaluate_vent_transfer,
     solve_merged_junction,
 )
@@ -248,8 +249,25 @@ def simulate_project(
             )
             z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
 
+        h_dd_cav = np.ones(n, dtype=np.complex128)
+        if ch.acoustic.dd_cavity.enabled:
+            h_dd_cav, h_dd_mech = evaluate_dd_cavity_coupling(
+                freqs,
+                ch.acoustic.dd_cavity,
+                resonance_hz=ch.driver.resonance_hz,
+                q_factor=ch.driver.q_factor,
+                pkg_length_mm=ch.driver.pkg_length_mm,
+                env=project.environment,
+            )
+            omega_ch = 2.0 * np.pi * freqs
+            z_blocked = float(ch.driver.dc_resistance_ohm) + 1j * omega_ch * (float(ch.driver.inductance_mh) * 1e-3)
+            z_motional = z_d - z_blocked
+            z_d_coupled = z_blocked + z_motional * h_dd_mech
+            r_floor = 0.5 * float(ch.driver.dc_resistance_ohm)
+            z_d = np.maximum(np.real(z_d_coupled), r_floor) + 1j * np.imag(z_d_coupled)
+
         h_elec, z_ch = evaluate_channel_circuit(freqs, z_d, ch.crossover)
-        h_vent = evaluate_vent_transfer(freqs, ch.acoustic.vent, env=project.environment)
+        h_vent = evaluate_vent_transfer(freqs, ch.acoustic.vent, env=project.environment) * h_dd_cav
 
         polarity = -1.0 if ch.invert_polarity else 1.0
         gain_lin = 10.0 ** (float(ch.gain_offset_db) / 20.0)

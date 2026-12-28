@@ -36,6 +36,7 @@ def _freq_cache_key(freqs: np.ndarray) -> tuple[int, float, float, float]:
 from iem_designer.models.acoustic import (
     AcousticPath,
     CouplerSpec,
+    DDCavitySpec,
     EnvironmentSpec,
     HelmholtzNotchSpec,
     SharedNozzleBore,
@@ -586,6 +587,128 @@ def evaluate_vent_transfer(
     z_cav = 1.0 / (1j * omega * c_a)
     h_leak = z_vent / np.where(np.abs(z_vent + z_cav * 0.25) > 1e-18, z_vent + z_cav * 0.25, 1e-18 + 0j)
     return np.where(np.isfinite(h_leak), h_leak, 1.0 + 0j).astype(np.complex128)
+
+
+def dd_cavity_summary(spec: DDCavitySpec, env: Optional[EnvironmentSpec] = None) -> dict:
+    """Compute effective back volume and Helmholtz vent tuning frequencies for a DD cavity."""
+    rho, c, _ = air_properties(env)
+    fill = float(np.clip(spec.absorber_fill_ratio, 0.0, 1.0))
+    eff_back_vol_mm3 = float(spec.back_volume_mm3) * (1.0 + 0.20 * fill)
+
+    f_rear_vent_hz = 0.0
+    if spec.back_vent_enabled:
+        r_vb = max(float(spec.back_vent_diameter_mm) * 0.5e-3, 0.04e-3)
+        a_vb = np.pi * r_vb * r_vb
+        l_vb_eff = max(float(spec.back_vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * r_vb
+        m_vb = rho * l_vb_eff / a_vb
+        c_ab = max(eff_back_vol_mm3, 5.0) * 1e-9 / (rho * c * c)
+        f_rear_vent_hz = float(1.0 / (2.0 * np.pi * np.sqrt(m_vb * c_ab)))
+
+    f_front_vent_hz = 0.0
+    if spec.front_vent_enabled:
+        r_vf = max(float(spec.front_vent_diameter_mm) * 0.5e-3, 0.04e-3)
+        a_vf = np.pi * r_vf * r_vf
+        l_vf_eff = max(float(spec.front_vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * r_vf
+        m_vf = rho * l_vf_eff / a_vf
+        c_af = max(float(spec.front_volume_mm3), 2.0) * 1e-9 / (rho * c * c)
+        f_front_vent_hz = float(1.0 / (2.0 * np.pi * np.sqrt(m_vf * c_af)))
+
+    return {
+        "eff_back_volume_mm3": eff_back_vol_mm3,
+        "f_rear_vent_hz": f_rear_vent_hz,
+        "f_front_vent_hz": f_front_vent_hz,
+    }
+
+
+def evaluate_dd_cavity_coupling(
+    freqs: np.ndarray,
+    spec: DDCavitySpec,
+    resonance_hz: float = 140.0,
+    q_factor: float = 1.6,
+    pkg_length_mm: float = 10.0,
+    env: Optional[EnvironmentSpec] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate coupled DD front/back dual-cavity LEM response.
+
+    Returns `(h_cavity_fr, h_mech_ratio)` as complex arrays matching `freqs.shape`.
+    """
+    freqs = np.asarray(freqs, dtype=float)
+    ones = np.ones_like(freqs, dtype=np.complex128)
+    if not spec.enabled:
+        return ones, ones
+
+    rho, c, mu = air_properties(env)
+    omega = 2.0 * np.pi * freqs
+
+    # Diaphragm geometry & acoustic mechanical parameters
+    if float(spec.diaphragm_diameter_mm) > 0.0:
+        d_mm = float(spec.diaphragm_diameter_mm)
+    else:
+        d_mm = float(np.clip(0.82 * float(pkg_length_mm), 5.0, 14.0))
+    s_d = np.pi * (d_mm * 0.5e-3) ** 2
+    f0 = float(np.clip(resonance_hz, 40.0, 450.0)) if float(resonance_hz) <= 500.0 else 140.0
+    q_m = float(np.clip(q_factor, 0.6, 5.0))
+
+    m_ms = 18.0e-6 * ((s_d / (np.pi * (4.1e-3) ** 2)) ** 1.25)
+    m_as = m_ms / (s_d * s_d)
+    w0 = 2.0 * np.pi * f0
+    c_as = 1.0 / (w0 * w0 * m_as)
+    r_as = (w0 * m_as) / q_m
+    z_diaph = r_as + 1j * omega * m_as + 1.0 / (1j * omega * c_as)
+
+    # Rear chamber + rear vent + rear tuning paper + absorber fill
+    fill = float(np.clip(spec.absorber_fill_ratio, 0.0, 1.0))
+    v_back_m3 = max(float(spec.back_volume_mm3), 5.0) * 1e-9 * (1.0 + 0.20 * fill)
+    c_ab = v_back_m3 / (rho * c * c)
+    r_fill = fill * 120.0 * KNOWLES_TO_MKS
+    y_cav_b = (1j * omega * c_ab) / (1.0 + 1j * omega * c_ab * r_fill)
+
+    if spec.back_vent_enabled:
+        r_vb = max(float(spec.back_vent_diameter_mm) * 0.5e-3, 0.04e-3)
+        a_vb = np.pi * r_vb * r_vb
+        l_vb_eff = max(float(spec.back_vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * r_vb
+        m_vb = rho * l_vb_eff / a_vb
+        r_visc_vb = (8.0 * mu * l_vb_eff) / (np.pi * (r_vb ** 4))
+        r_vb_tot = r_visc_vb + max(float(spec.back_vent_damping_ohm), 0.0) * KNOWLES_TO_MKS
+        y_vb = 1.0 / (r_vb_tot + 1j * omega * m_vb)
+    else:
+        y_vb = np.zeros_like(freqs, dtype=np.complex128)
+
+    y_box_b = y_cav_b + y_vb
+    z_box_b = 1.0 / np.where(np.abs(y_box_b) > 1e-24, y_box_b, 1e-24 + 0j)
+    z_back = max(float(spec.rear_tuning_paper_ohm), 0.0) * KNOWLES_TO_MKS + z_box_b
+    z_back_ref = 150.0 * KNOWLES_TO_MKS
+
+    # Front chamber + front vent
+    v_front_m3 = max(float(spec.front_volume_mm3), 2.0) * 1e-9
+    c_af = v_front_m3 / (rho * c * c)
+    c_af_ref = 25.0e-9 / (rho * c * c)
+
+    if spec.front_vent_enabled:
+        r_vf = max(float(spec.front_vent_diameter_mm) * 0.5e-3, 0.04e-3)
+        a_vf = np.pi * r_vf * r_vf
+        l_vf_eff = max(float(spec.front_vent_length_mm) * 1e-3, 0.1e-3) + 1.7 * r_vf
+        m_vf = rho * l_vf_eff / a_vf
+        r_visc_vf = (8.0 * mu * l_vf_eff) / (np.pi * (r_vf ** 4))
+        r_vf_tot = r_visc_vf + max(float(spec.front_vent_damping_ohm), 0.0) * KNOWLES_TO_MKS
+        y_vf = 1.0 / (r_vf_tot + 1j * omega * m_vf)
+    else:
+        y_vf = np.zeros_like(freqs, dtype=np.complex128)
+
+    z_f_load = DD_DRIVER_Z_ACOUST_MKS * 0.30
+    y_f_load = 1.0 / z_f_load
+    y_f_sum = y_f_load + y_vf
+    h_front_leak = y_f_load / np.where(np.abs(y_f_sum) > 1e-24, y_f_sum, 1e-24 + 0j)
+    h_front_cav = (1.0 + 1j * omega * c_af_ref * z_f_load) / (1.0 + 1j * omega * c_af * z_f_load)
+
+    denom_mech = z_diaph + z_back
+    h_mech = (z_diaph + z_back_ref) / np.where(np.abs(denom_mech) > 1e-24, denom_mech, 1e-24 + 0j)
+    h_total = h_mech * h_front_leak * h_front_cav
+
+    return (
+        np.where(np.isfinite(h_total), h_total, 1.0 + 0j).astype(np.complex128),
+        np.where(np.isfinite(h_mech), h_mech, 1.0 + 0j).astype(np.complex128),
+    )
 
 
 def evaluate_shared_nozzle_transfer(

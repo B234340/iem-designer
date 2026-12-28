@@ -185,6 +185,17 @@ def export_bom_csv(project: IEMProject, output_path: Union[str, Path]) -> Path:
                 "1",
                 f"Damp={vt.damping_ohm:.0f} Ωa",
             ))
+        dc = ch.acoustic.dd_cavity
+        if dc.enabled:
+            bv_s = f"Ø{dc.back_vent_diameter_mm:.2f}×{dc.back_vent_length_mm:.1f}mm ({dc.back_vent_damping_ohm:.0f}Ωa)" if dc.back_vent_enabled else "Sealed"
+            fv_s = f"Ø{dc.front_vent_diameter_mm:.2f}×{dc.front_vent_length_mm:.1f}mm ({dc.front_vent_damping_ohm:.0f}Ωa)" if dc.front_vent_enabled else "Sealed"
+            rows.append((
+                ch.label,
+                "DD Cavity",
+                f"Back {dc.back_volume_mm3:.0f}mm³ [{bv_s}] / Front {dc.front_volume_mm3:.0f}mm³ [{fv_s}]",
+                "1",
+                f"Paper={dc.rear_tuning_paper_ohm:.0f} Ωa; Absorber={dc.absorber_fill_ratio*100:.0f}%",
+            ))
 
     if project.shared_nozzle.enabled:
         sn = project.shared_nozzle

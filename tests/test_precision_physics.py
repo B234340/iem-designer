@@ -251,3 +251,123 @@ def test_custom_fr_and_z_phase_unwrap_avoids_180_seam_error(tmp_path):
     # Correct unwrapped midpoint is near +/-180 deg (|angle| > 165 deg), NOT 0 deg!
     assert abs(float(np.angle(p[0], deg=True))) > 165.0
     assert abs(float(np.angle(z[0], deg=True))) > 165.0
+
+
+def test_dd_dual_cavity_coupling_and_volume_estimation(tmp_path):
+    """DD dual-cavity LEM models rear/front chambers, vents, paper, absorber, and mesh volume."""
+    from iem_designer.data import get_driver_preset
+    from iem_designer.engine.acoustics import dd_cavity_summary, evaluate_dd_cavity_coupling
+    from iem_designer.engine.exporters import export_bom_csv
+    from iem_designer.engine.layout import estimate_internal_cavity_volume_mm3
+    from iem_designer.engine.report import export_design_report_html
+    from iem_designer.models import AcousticPath, CrossoverNetwork, DDCavitySpec, DriverChannel, IEMProject, TubeSegment
+
+    freqs = np.geomspace(20.0, 20000.0, 256)
+    dd_name = next(n for n in ("10mm LCP DD", "10mm Dynamic (DD)") if True)
+    try:
+        drv = get_driver_preset(dd_name)
+    except KeyError:
+        from iem_designer.data import list_driver_preset_names
+        drv = next(get_driver_preset(n) for n in list_driver_preset_names() if get_driver_preset(n).driver_type.value == "DD")
+
+    base_proj = IEMProject(
+        name="DD Cavity Test",
+        channels=[
+            DriverChannel(
+                id="dd1",
+                label="DD Woofer",
+                driver=drv,
+                crossover=CrossoverNetwork(enabled=False),
+                acoustic=AcousticPath(
+                    tubes=[TubeSegment(length_mm=6.0, inner_diameter_mm=2.4)],
+                    dd_cavity=DDCavitySpec(enabled=False),
+                ),
+            )
+        ],
+    )
+    sim_off = simulate_project(base_proj, freqs=freqs)
+
+    # Disabled DD cavity must be exact identity
+    h_fr_off, h_m_off = evaluate_dd_cavity_coupling(freqs, DDCavitySpec(enabled=False))
+    assert np.allclose(h_fr_off, 1.0 + 0j)
+    assert np.allclose(h_m_off, 1.0 + 0j)
+
+    # Small sealed rear cavity vs large vented rear cavity
+    small_sealed = base_proj.model_copy(deep=True)
+    small_sealed.channels[0].acoustic.dd_cavity = DDCavitySpec(
+        enabled=True,
+        back_volume_mm3=80.0,
+        back_vent_enabled=False,
+        front_vent_enabled=False,
+        rear_tuning_paper_ohm=0.0,
+    )
+    large_vented = base_proj.model_copy(deep=True)
+    large_vented.channels[0].acoustic.dd_cavity = DDCavitySpec(
+        enabled=True,
+        back_volume_mm3=600.0,
+        back_vent_enabled=True,
+        back_vent_diameter_mm=1.0,
+        back_vent_length_mm=1.2,
+        back_vent_damping_ohm=250.0,
+        front_vent_enabled=False,
+        rear_tuning_paper_ohm=0.0,
+    )
+    sim_small = simulate_project(small_sealed, freqs=freqs)
+    sim_large = simulate_project(large_vented, freqs=freqs)
+
+    sub_mask = (freqs >= 30.0) & (freqs <= 60.0)
+    assert float(np.mean(sim_small.total_spl_db[sub_mask])) < float(np.mean(sim_large.total_spl_db[sub_mask]))
+    assert np.all(sim_small.total_impedance_ohm > 0.0)
+    assert np.all(sim_large.total_impedance_ohm > 0.0)
+
+    # Front vent should attenuate low frequencies compared to sealed front chamber
+    fv_on = large_vented.model_copy(deep=True)
+    fv_on.channels[0].acoustic.dd_cavity.front_vent_enabled = True
+    fv_on.channels[0].acoustic.dd_cavity.front_vent_diameter_mm = 0.8
+    fv_on.channels[0].acoustic.dd_cavity.front_vent_damping_ohm = 100.0
+    sim_fv = simulate_project(fv_on, freqs=freqs)
+    assert float(np.mean(sim_fv.total_spl_db[sub_mask])) < float(np.mean(sim_large.total_spl_db[sub_mask]))
+
+    # Larger front chamber volume should roll off 2-6 kHz relative to smaller front chamber
+    fc_small = large_vented.model_copy(deep=True)
+    fc_small.channels[0].acoustic.dd_cavity.front_volume_mm3 = 15.0
+    fc_large = large_vented.model_copy(deep=True)
+    fc_large.channels[0].acoustic.dd_cavity.front_volume_mm3 = 120.0
+    h_fc_s, _ = evaluate_dd_cavity_coupling(freqs, fc_small.channels[0].acoustic.dd_cavity, drv.resonance_hz, drv.q_factor, drv.pkg_length_mm)
+    h_fc_l, _ = evaluate_dd_cavity_coupling(freqs, fc_large.channels[0].acoustic.dd_cavity, drv.resonance_hz, drv.q_factor, drv.pkg_length_mm)
+    hf_mask = (freqs >= 2000.0) & (freqs <= 6000.0)
+    assert float(np.mean(np.abs(h_fc_l[hf_mask]))) < float(np.mean(np.abs(h_fc_s[hf_mask])))
+
+    # Absorber fill expands effective back volume and lowers rear vent Helmholtz tuning
+    s_empty = dd_cavity_summary(DDCavitySpec(enabled=True, back_volume_mm3=300.0, absorber_fill_ratio=0.0))
+    s_full = dd_cavity_summary(DDCavitySpec(enabled=True, back_volume_mm3=300.0, absorber_fill_ratio=1.0))
+    assert np.isclose(s_full["eff_back_volume_mm3"], 360.0)
+    assert s_full["f_rear_vent_hz"] < s_empty["f_rear_vent_hz"]
+
+    # Mesh-based internal cavity volume calculation (10x10x10 mm cube = 1000 mm^3 outer -> 620 gross)
+    verts = np.array([
+        [0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0],
+        [0, 0, 10], [10, 0, 10], [10, 10, 10], [0, 10, 10],
+    ], dtype=float)
+    faces = np.array([
+        [0, 2, 1], [0, 3, 2],
+        [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4],
+        [2, 3, 7], [2, 7, 6],
+        [0, 4, 7], [0, 7, 3],
+        [1, 2, 6], [1, 6, 5],
+    ], dtype=int)
+    vol_with_drv = estimate_internal_cavity_volume_mm3(base_proj, {"mesh_vertices": verts, "mesh_faces": faces})
+    empty_proj = IEMProject(name="Empty", channels=[])
+    vol_empty = estimate_internal_cavity_volume_mm3(empty_proj, {"mesh_vertices": verts, "mesh_faces": faces})
+    assert np.isclose(vol_empty, 620.0, atol=0.2)
+    assert vol_with_drv < vol_empty
+
+    # BOM CSV & HTML report include DD Cavity entry
+    bom_path = tmp_path / "dd_bom.csv"
+    html_path = tmp_path / "dd_report.html"
+    export_bom_csv(fv_on, bom_path)
+    export_design_report_html(fv_on, sim_fv, html_path)
+    assert "DD Cavity" in bom_path.read_text(encoding="utf-8-sig")
+    assert "DD Cavity" in html_path.read_text(encoding="utf-8")
+    assert not np.allclose(sim_off.total_spl_db, sim_small.total_spl_db)

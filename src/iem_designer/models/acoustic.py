@@ -21,6 +21,25 @@ class VentSpec(BaseModel):
     damping_ohm: float = Field(default=300.0, ge=0.0, description="Vent mesh resistance (Knowles acoustic Ohm)")
 
 
+class DDCavitySpec(BaseModel):
+    """Coupled dual-cavity acoustic model for dynamic drivers inside an IEM shell."""
+
+    enabled: bool = Field(default=False, description="Enable DD front/back dual-cavity LEM coupling")
+    front_volume_mm3: float = Field(default=35.0, gt=0.0, description="Front chamber volume [mm^3]")
+    front_vent_enabled: bool = Field(default=True, description="Enable front chamber vent")
+    front_vent_diameter_mm: float = Field(default=0.45, gt=0.0, description="Front vent diameter [mm]")
+    front_vent_length_mm: float = Field(default=1.2, gt=0.0, description="Front vent length [mm]")
+    front_vent_damping_ohm: float = Field(default=680.0, ge=0.0, description="Front vent mesh resistance [Knowles Ohm]")
+    back_volume_mm3: float = Field(default=350.0, gt=0.0, description="Rear shell cavity volume [mm^3]")
+    back_vent_enabled: bool = Field(default=True, description="Enable rear chamber vent")
+    back_vent_diameter_mm: float = Field(default=0.8, gt=0.0, description="Rear vent diameter [mm]")
+    back_vent_length_mm: float = Field(default=1.5, gt=0.0, description="Rear vent length [mm]")
+    back_vent_damping_ohm: float = Field(default=330.0, ge=0.0, description="Rear vent mesh resistance [Knowles Ohm]")
+    rear_tuning_paper_ohm: float = Field(default=250.0, ge=0.0, description="DD rear tuning paper resistance [Knowles Ohm]")
+    absorber_fill_ratio: float = Field(default=0.0, ge=0.0, le=1.0, description="Shell absorber fill ratio (0.0–1.0)")
+    diaphragm_diameter_mm: float = Field(default=0.0, ge=0.0, description="Effective diaphragm diameter [mm] (0 = auto)")
+
+
 class HelmholtzNotchSpec(BaseModel):
     """Side-branch acoustic Helmholtz resonator notch trap along a sound bore."""
 
@@ -89,6 +108,9 @@ class AcousticPath(BaseModel):
         default=0.5, ge=0.0, le=1.0, description="Normalized damper position along total tube length"
     )
     vent: VentSpec = Field(default_factory=VentSpec, description="Optional front/back vent resonator")
+    dd_cavity: DDCavitySpec = Field(
+        default_factory=DDCavitySpec, description="Optional DD front/back dual-cavity coupled model"
+    )
     helmholtz_notch: HelmholtzNotchSpec = Field(
         default_factory=HelmholtzNotchSpec, description="Optional side-branch Helmholtz acoustic notch"
     )

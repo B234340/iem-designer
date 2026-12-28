@@ -138,6 +138,15 @@ def export_design_report_html(
         hn = ch.acoustic.helmholtz_notch
         if hn.enabled:
             bom_rows.append(f"<tr><td>{lbl}</td><td>Helmholtz Notch</td><td>Neck Ø{hn.neck_diameter_mm:.2f}×{hn.neck_length_mm:.2f} mm, {hn.cavity_volume_mm3:.1f} mm³</td><td>Side-branch @ {hn.position_ratio:.2f}</td></tr>")
+        dc = ch.acoustic.dd_cavity
+        if dc.enabled:
+            bv_s = f"Ø{dc.back_vent_diameter_mm:.2f}×{dc.back_vent_length_mm:.1f} mm ({dc.back_vent_damping_ohm:.0f} Ωa)" if dc.back_vent_enabled else "Sealed"
+            fv_s = f"Ø{dc.front_vent_diameter_mm:.2f}×{dc.front_vent_length_mm:.1f} mm ({dc.front_vent_damping_ohm:.0f} Ωa)" if dc.front_vent_enabled else "Sealed"
+            bom_rows.append(
+                f"<tr><td>{lbl}</td><td>DD Cavity</td>"
+                f"<td>Back {dc.back_volume_mm3:.0f} mm³ [{bv_s}] / Front {dc.front_volume_mm3:.0f} mm³ [{fv_s}]</td>"
+                f"<td>Paper {dc.rear_tuning_paper_ohm:.0f} Ωa, Absorber {dc.absorber_fill_ratio*100:.0f}%</td></tr>"
+            )
         vt = ch.acoustic.vent
         if vt.enabled:
             bom_rows.append(f"<tr><td>{lbl}</td><td>Vent ({html.escape(vt.vent_type)})</td><td>Ø{vt.vent_diameter_mm:.2f}×{vt.vent_length_mm:.2f} mm, {vt.cavity_volume_mm3:.0f} mm³</td><td>Damp {vt.damping_ohm:.0f} Ωa</td></tr>")

@@ -3,6 +3,7 @@
 from .acoustic import (
     AcousticPath,
     CouplerSpec,
+    DDCavitySpec,
     EnvironmentSpec,
     SharedNozzleBore,
     TubeSegment,
@@ -18,6 +19,7 @@ __all__ = [
     "CableSpec",
     "CouplerSpec",
     "CrossoverNetwork",
+    "DDCavitySpec",
     "DriverChannel",
     "DriverPlacement",
     "DriverSpec",
