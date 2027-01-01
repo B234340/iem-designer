@@ -1,4 +1,4 @@
-"""IEM driver preset database (42 models) with datasheet-grounded IEC 711 FR & Z curves.
+"""IEM driver preset database (88 models) with datasheet-grounded IEC 711 FR & Z curves.
 
 All embedded `fr_points` are referenced to 1 Vrms input (100 mV datasheet specs shifted +20 dB)
 coupled to an IEC 60318-4 (IEC 711) ear simulator.
@@ -422,6 +422,152 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
             (4000, 56.0), (7000, 42.0), (10000, 34.0), (15000, 28.0), (20000, 24.0),
         ],
     ),
+    "Sonion EST65QB02 (Quad Electrostatic)": DriverSpec(
+        id="sonion_est65qb02",
+        name="Sonion EST65QB02 (Quad Electrostatic)",
+        driver_type=DriverType.EST,
+        manufacturer="Sonion",
+        role="Super-Tweeter",
+        sensitivity_db_spl_at_1v=111.0,
+        dc_resistance_ohm=42.0,
+        inductance_mh=0.4,
+        resonance_hz=14500.0,
+        q_factor=1.7,
+        impedance_peak_ohm=24.0,
+        low_cutoff_hz=4500.0,
+        high_cutoff_hz=40000.0,
+        pkg_length_mm=9.80,
+        pkg_width_mm=6.50,
+        pkg_height_mm=4.60,
+        use_measured_fr=True,
+        fr_source="Sonion EST65QB02 Quad Super-Tweeter Typical (IEC 711, 1 Vrms)",
+        fr_points=[
+            (20, 55.0), (100, 63.0), (500, 75.0), (1000, 82.0), (2000, 90.5),
+            (3000, 97.0), (4500, 103.5), (6000, 107.5), (7500, 110.2), (9000, 111.8),
+            (11000, 113.2), (13000, 114.0), (15000, 114.2), (17500, 113.5), (20000, 112.5),
+        ],
+        z_points=[
+            (20, 68.0), (100, 62.0), (500, 52.0), (1000, 45.0), (2000, 38.0),
+            (4000, 30.0), (7000, 24.0), (10000, 20.5), (15000, 17.5), (20000, 16.0),
+        ],
+    ),
+    "Sonion EST65DB01 (Dual High-Sens EST)": DriverSpec(
+        id="sonion_est65db01",
+        name="Sonion EST65DB01 (Dual High-Sens EST)",
+        driver_type=DriverType.EST,
+        manufacturer="Sonion",
+        role="Super-Tweeter",
+        sensitivity_db_spl_at_1v=109.5,
+        dc_resistance_ohm=65.0,
+        inductance_mh=0.45,
+        resonance_hz=14200.0,
+        q_factor=1.8,
+        impedance_peak_ohm=32.0,
+        low_cutoff_hz=4500.0,
+        high_cutoff_hz=38000.0,
+        pkg_length_mm=6.50,
+        pkg_width_mm=6.50,
+        pkg_height_mm=4.50,
+        use_measured_fr=True,
+        fr_source="Sonion EST65DB01 Dual High-Sens Super-Tweeter Typical (IEC 711, 1 Vrms)",
+        fr_points=[
+            (20, 53.5), (100, 61.5), (500, 73.5), (1000, 80.5), (2000, 89.0),
+            (3000, 95.5), (4500, 102.0), (6000, 106.0), (7500, 108.7), (9000, 110.3),
+            (11000, 111.7), (13000, 112.5), (15000, 112.7), (17500, 112.0), (20000, 111.0),
+        ],
+        z_points=[
+            (20, 98.0), (100, 90.0), (500, 76.0), (1000, 66.0), (2000, 56.0),
+            (4000, 44.0), (7000, 34.0), (10000, 27.5), (15000, 23.0), (20000, 20.0),
+        ],
+    ),
+    "7-Layer Piezo Ceramic Tweeter (PZT)": DriverSpec(
+        id="piezo_7layer_pzt",
+        name="7-Layer Piezo Ceramic Tweeter (PZT)",
+        driver_type=DriverType.EST,
+        manufacturer="Generic",
+        role="Super-Tweeter",
+        sensitivity_db_spl_at_1v=106.0,
+        dc_resistance_ohm=90.0,
+        inductance_mh=0.2,
+        resonance_hz=12500.0,
+        q_factor=2.2,
+        impedance_peak_ohm=30.0,
+        low_cutoff_hz=4000.0,
+        high_cutoff_hz=32000.0,
+        pkg_length_mm=10.0,
+        pkg_width_mm=10.0,
+        pkg_height_mm=1.8,
+        use_measured_fr=True,
+        fr_source="7-Layer PZT Piezo Ceramic Super-Tweeter Typical (IEC 711, 1 Vrms)",
+        fr_points=[
+            (20, 48.0), (100, 56.0), (500, 68.0), (1000, 76.0), (2000, 84.5),
+            (3000, 91.0), (4000, 96.5), (5500, 101.5), (7500, 104.5), (9500, 107.0),
+            (11500, 109.5), (13000, 109.0), (15000, 106.5), (17500, 104.0), (20000, 102.0),
+        ],
+        z_points=[
+            (20, 220.0), (100, 180.0), (500, 130.0), (1000, 95.0), (2000, 68.0),
+            (4000, 48.0), (7000, 34.0), (10000, 26.0), (15000, 20.0), (20000, 16.5),
+        ],
+    ),
+    "xMEMS Cowell (MEMS Tweeter)": DriverSpec(
+        id="xmems_cowell",
+        name="xMEMS Cowell (MEMS Tweeter)",
+        driver_type=DriverType.EST,
+        manufacturer="xMEMS",
+        role="Super-Tweeter",
+        sensitivity_db_spl_at_1v=105.0,
+        dc_resistance_ohm=60.0,
+        inductance_mh=0.1,
+        resonance_hz=18000.0,
+        q_factor=1.4,
+        impedance_peak_ohm=12.0,
+        low_cutoff_hz=3000.0,
+        high_cutoff_hz=40000.0,
+        pkg_length_mm=6.30,
+        pkg_width_mm=4.30,
+        pkg_height_mm=1.15,
+        use_measured_fr=True,
+        fr_source="xMEMS Cowell Solid-State Tweeter Typical (IEC 711, 1 Vrms)",
+        fr_points=[
+            (20, 58.0), (100, 65.0), (500, 77.0), (1000, 84.0), (2000, 92.5),
+            (3000, 98.5), (4500, 103.0), (6000, 105.0), (8000, 105.8), (10000, 106.2),
+            (12500, 106.5), (15000, 106.8), (17500, 106.5), (20000, 106.0),
+        ],
+        z_points=[
+            (20, 180.0), (100, 150.0), (500, 110.0), (1000, 82.0), (2000, 58.0),
+            (4000, 40.0), (7000, 29.0), (10000, 23.0), (15000, 18.0), (20000, 14.5),
+        ],
+    ),
+    "xMEMS Montara (Full-Range MEMS)": DriverSpec(
+        id="xmems_montara",
+        name="xMEMS Montara (Full-Range MEMS)",
+        driver_type=DriverType.EST,
+        manufacturer="xMEMS",
+        role="Full",
+        sensitivity_db_spl_at_1v=104.0,
+        dc_resistance_ohm=55.0,
+        inductance_mh=0.1,
+        resonance_hz=16000.0,
+        q_factor=1.2,
+        impedance_peak_ohm=10.0,
+        low_cutoff_hz=20.0,
+        high_cutoff_hz=40000.0,
+        pkg_length_mm=6.50,
+        pkg_width_mm=4.50,
+        pkg_height_mm=1.15,
+        use_measured_fr=True,
+        fr_source="xMEMS Montara Full-Range Solid-State Typical (IEC 711, 1 Vrms)",
+        fr_points=[
+            (20, 103.5), (40, 103.6), (80, 103.8), (150, 103.9), (300, 104.0),
+            (600, 104.0), (1000, 104.0), (1500, 104.8), (2200, 106.5), (3000, 108.2),
+            (4200, 106.8), (6000, 105.5), (8500, 105.8), (11000, 106.0), (14000, 105.8),
+            (17000, 105.2), (20000, 104.5),
+        ],
+        z_points=[
+            (20, 160.0), (100, 135.0), (500, 98.0), (1000, 74.0), (2000, 52.0),
+            (4000, 36.0), (7000, 26.0), (10000, 20.5), (15000, 16.0), (20000, 13.0),
+        ],
+    ),
     "Generic 14.2mm Planar": DriverSpec(
         id="generic_14_2_planar",
         name="Generic 14.2mm Planar",
@@ -454,9 +600,29 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
     ),
 }
 
-# --- Additional 31 Popular Drivers (total = 42) ---
+# --- Additional 72 Popular Drivers (total = 88) ---
 _EXTRA_SPECS = [
-    # Knowles (11 more -> 16 total)
+    # Knowles (21 more -> 26 total)
+    ("Knowles DTEC-31118 (Dual Woofer BA)", "knowles_dtec_31118", "Knowles", "Woofer", DriverType.BA,
+     136.0, 10.5, 4.0, 1750, 2.2, 40.0, 20, 2400, (7.0, 5.2, 4.4), [(1750, 6.5, 2.1)], "Knowles DTEC-31118 Typical (IEC 711, 1 Vrms)", 2.5, 30.0),
+    ("Knowles VTEC-30000 (Vented Woofer BA)", "knowles_vtec_30000", "Knowles", "Woofer", DriverType.BA,
+     131.0, 18.0, 3.6, 1600, 2.0, 44.0, 20, 2200, (7.0, 5.2, 3.4), [(1600, 5.5, 2.0)], "Knowles VTEC-30000 Typical (IEC 711, 1 Vrms)", 3.0, 34.0),
+    ("Knowles ED-30008 (Mid/Full BA)", "knowles_ed_30008", "Knowles", "Mid", DriverType.BA,
+     121.0, 28.0, 3.0, 2250, 2.9, 55.0, 110, 6600, (6.32, 4.31, 2.97), [(2250, 9.5, 2.7)], "Knowles ED-30008 Typical (IEC 711, 1 Vrms)", 0.0, 48.0),
+    ("Knowles FK-23451 (Mid/High BA)", "knowles_fk_23451", "Knowles", "Mid", DriverType.BA,
+     120.5, 19.5, 1.8, 3200, 2.6, 38.0, 150, 8500, (5.0, 2.73, 1.98), [(3200, 7.5, 2.4), (7500, 3.5, 2.8)], "Knowles FK-23451 Typical (IEC 711, 1 Vrms)", 0.0, 28.0),
+    ("Knowles RAB-32033 (Full-Range BA)", "knowles_rab_32033", "Knowles", "Full", DriverType.BA,
+     120.0, 32.0, 2.6, 2700, 2.5, 48.0, 65, 7800, (5.2, 3.0, 2.2), [(2700, 6.5, 2.4), (6600, 3.0, 2.8)], "Knowles RAB-32033 Typical (IEC 711, 1 Vrms)", 0.5, 44.0),
+    ("Knowles RDE-33729 (High-Output Mid BA)", "knowles_rde_33729", "Knowles", "Mid", DriverType.BA,
+     127.0, 9.5, 1.7, 2400, 2.5, 32.0, 80, 7500, (6.3, 4.3, 3.0), [(2400, 8.0, 2.4)], "Knowles RDE-33729 Typical (IEC 711, 1 Vrms)", 0.5, 19.0),
+    ("Knowles SR-32453 (Tweeter BA)", "knowles_sr_32453", "Knowles", "Tweeter", DriverType.BA,
+     118.0, 12.0, 0.85, 5600, 2.8, 30.0, 1800, 19500, (5.0, 2.73, 2.0), [(4900, 5.5, 2.5), (11000, 5.5, 2.8)], "Knowles SR-32453 Typical (IEC 711, 1 Vrms)", 0.0, 18.0),
+    ("Knowles GQ-30783-000 (Dual 2-Way BA)", "knowles_gq_30783_000", "Knowles", "Full", DriverType.BA,
+     129.5, 18.0, 3.2, 2400, 2.4, 35.0, 70, 13500, (6.30, 4.29, 6.30), [(2400, 6.5, 2.3), (9000, 4.5, 2.8)], "Knowles GQ-30783-000 Datasheet (IEC 711, 1 Vrms = 100mV + 20 dB)", 0.5, 39.4),
+    ("Knowles SWFK-32625 (Dual Tweeter BA)", "knowles_swfk_32625", "Knowles", "Tweeter", DriverType.BA,
+     116.5, 4.5, 0.55, 5800, 2.8, 22.0, 1800, 19000, (6.60, 2.73, 3.86), [(4800, 6.0, 2.5), (10500, 6.0, 2.8)], "Knowles SWFK-32625 Typical (IEC 711, 1 Vrms = 100mV + 20 dB)", 0.0, 7.0),
+    ("Knowles CI-30120 (Woofer BA)", "knowles_ci_30120", "Knowles", "Woofer", DriverType.BA,
+     134.5, 16.5, 4.5, 2200, 2.3, 65.0, 22, 3200, (9.47, 7.18, 4.10), [(2200, 7.0, 2.2)], "Knowles CI-30120 Typical (IEC 711, 1 Vrms = 100mV + 20 dB)", 1.5, 41.0),
     ("Knowles DTEC-30265 (Dual Woofer BA)", "knowles_dtec_30265", "Knowles", "Woofer", DriverType.BA,
      134.0, 9.5, 4.2, 1850, 2.3, 42.0, 20, 2600, (7.0, 5.2, 4.4), [(1850, 7.5, 2.2)], "Knowles DTEC-30265 Typical (IEC 711, 1 Vrms)", 2.0, 32.0),
     ("Knowles GV-32830 (Woofer BA)", "knowles_gv_32830", "Knowles", "Woofer", DriverType.BA,
@@ -480,7 +646,19 @@ _EXTRA_SPECS = [
     ("Knowles RAD-33518 (Super-Tweeter BA)", "knowles_rad_33518", "Knowles", "Super-Tweeter", DriverType.BA,
      117.5, 9.0, 0.65, 7800, 2.9, 24.0, 2800, 22000, (4.8, 2.6, 1.9), [(7800, 5.5, 2.6), (13800, 6.0, 3.0)], "Knowles RAD-33518 Typical (IEC 711, 1 Vrms)", 0.0, 14.0),
 
-    # Sonion (11 more -> 14 total including 38D1XJ, 2389, EST65DA01)
+    # Sonion (18 more -> 22 total including 38D1XJ, 2389, EST65DA01, EST65QB02, EST65DB01)
+    ("Sonion 38D2XJ (Vented Dual Woofer BA)", "sonion_38d2xj", "Sonion", "Woofer", DriverType.BA,
+     136.5, 7.0, 1.5, 1050, 1.9, 22.0, 20, 1350, (7.87, 5.60, 4.09), [(1050, 4.0, 1.9)], "Sonion 38D2XJ AcuPass Typical (IEC 711, 1 Vrms)", 4.5, 11.5),
+    ("Sonion 33AP007 (AcuPass Woofer BA)", "sonion_33ap007", "Sonion", "Woofer", DriverType.BA,
+     134.5, 10.0, 2.0, 1250, 2.1, 28.0, 20, 1500, (7.9, 5.6, 3.8), [(1250, 4.5, 2.0)], "Sonion 33AP007 AcuPass Typical (IEC 711, 1 Vrms)", 3.0, 16.5),
+    ("Sonion 28A005 (Dual Woofer/Low-Mid BA)", "sonion_28a005", "Sonion", "Woofer", DriverType.BA,
+     132.5, 9.8, 2.1, 1800, 2.2, 30.0, 25, 2800, (6.3, 4.3, 4.6), [(1800, 5.5, 2.1)], "Sonion 28A005 Typical (IEC 711, 1 Vrms)", 2.0, 18.5),
+    ("Sonion 2389D (Dual Mid/Full BA)", "sonion_2389d", "Sonion", "Mid", DriverType.BA,
+     128.5, 9.2, 1.6, 2500, 2.6, 30.0, 85, 7000, (6.3, 4.3, 4.8), [(2500, 8.0, 2.5), (5600, 3.5, 2.8)], "Sonion 2389D Typical (IEC 711, 1 Vrms)", 0.0, 21.0),
+    ("Sonion 2323 (Mid/Full BA)", "sonion_2323", "Sonion", "Mid", DriverType.BA,
+     121.5, 26.0, 2.8, 2500, 2.5, 58.0, 95, 7200, (6.3, 4.3, 2.95), [(2500, 7.5, 2.5)], "Sonion 2323 Typical (IEC 711, 1 Vrms)", 0.0, 44.0),
+    ("Sonion 29AC005 (Dual Full-Range BA)", "sonion_29ac005", "Sonion", "Full", DriverType.BA,
+     130.0, 7.8, 1.5, 2300, 2.3, 26.0, 40, 8800, (6.3, 4.3, 5.2), [(2300, 6.0, 2.2), (6400, 3.5, 2.6)], "Sonion 29AC005 Typical (IEC 711, 1 Vrms)", 2.0, 15.0),
     ("Sonion 38AM007 (Dual Woofer BA)", "sonion_38am007", "Sonion", "Woofer", DriverType.BA,
      136.0, 8.0, 1.6, 1250, 2.1, 26.0, 20, 1550, (7.9, 5.6, 4.1), [(1250, 4.5, 2.0)], "Sonion 38AM007 Typical (IEC 711, 1 Vrms)", 3.5, 14.0),
     ("Sonion 33AJ007i (Woofer BA)", "sonion_33aj007i", "Sonion", "Woofer", DriverType.BA,
@@ -506,7 +684,17 @@ _EXTRA_SPECS = [
     ("Sonion 44A005 (High-Output Dual Mid)", "sonion_44a005", "Sonion", "Mid", DriverType.BA,
      131.0, 7.2, 1.5, 2100, 2.2, 24.0, 55, 6200, (7.0, 4.9, 4.5), [(2100, 6.5, 2.2)], "Sonion 44A005 Typical (IEC 711, 1 Vrms)", 1.0, 13.5),
 
-    # Bellsing (3)
+    # Bellsing (8)
+    ("Bellsing 10013 (Woofer BA)", "bellsing_10013", "Bellsing", "Woofer", DriverType.BA,
+     131.0, 24.0, 6.5, 2000, 2.3, 72.0, 24, 2500, (9.4, 7.1, 4.1), [(2000, 7.0, 2.2)], "Bellsing 10013 Typical (IEC 711, 1 Vrms)", 1.5, 62.0),
+    ("Bellsing 22955 (Woofer BA)", "bellsing_22955", "Bellsing", "Woofer", DriverType.BA,
+     131.5, 29.0, 7.8, 2150, 2.4, 88.0, 24, 2500, (9.47, 7.18, 4.10), [(2150, 7.5, 2.3)], "Bellsing 22955 Typical (IEC 711, 1 Vrms)", 1.5, 78.0),
+    ("Bellsing 30265 (Dual Woofer BA)", "bellsing_30265", "Bellsing", "Woofer", DriverType.BA,
+     133.5, 10.2, 4.4, 1900, 2.3, 44.0, 22, 2500, (7.0, 5.2, 4.4), [(1900, 7.0, 2.2)], "Bellsing 30265 Typical (IEC 711, 1 Vrms)", 2.0, 34.0),
+    ("Bellsing 30095 (Tweeter BA)", "bellsing_30095", "Bellsing", "Tweeter", DriverType.BA,
+     115.5, 8.5, 0.95, 5900, 3.0, 40.0, 1900, 17500, (5.0, 2.73, 1.95), [(4400, 6.5, 2.6), (10200, 5.5, 2.8)], "Bellsing 30095 Typical (IEC 711, 1 Vrms)", 0.0, 14.5),
+    ("Bellsing 33518 (Super-Tweeter BA)", "bellsing_33518", "Bellsing", "Super-Tweeter", DriverType.BA,
+     117.0, 9.8, 0.7, 7600, 2.9, 26.0, 2800, 21000, (4.8, 2.6, 1.9), [(7600, 5.5, 2.6), (13500, 5.5, 2.9)], "Bellsing 33518 Typical (IEC 711, 1 Vrms)", 0.0, 15.0),
     ("Bellsing 30017 (Dual Mid/High BA)", "bellsing_30017", "Bellsing", "Tweeter", DriverType.BA,
      124.0, 12.0, 1.5, 3500, 2.7, 32.0, 280, 16500, (5.0, 2.7, 3.9), [(3500, 7.5, 2.5), (9200, 6.0, 2.8)], "Bellsing 30017 Typical (IEC 711, 1 Vrms)", 0.0, 20.0),
     ("Bellsing 29689 (Mid/Full BA)", "bellsing_29689", "Bellsing", "Mid", DriverType.BA,
@@ -514,7 +702,39 @@ _EXTRA_SPECS = [
     ("Bellsing 31736 (Dual Tweeter BA)", "bellsing_31736", "Bellsing", "Tweeter", DriverType.BA,
      121.5, 4.8, 0.55, 6400, 2.9, 22.0, 2100, 19000, (5.0, 2.7, 3.9), [(4700, 6.5, 2.6), (11200, 5.5, 2.8)], "Bellsing 31736 Typical (IEC 711, 1 Vrms)", 0.0, 7.5),
 
-    # Dynamic Diaphragm Variants (3 more -> 5 total)
+    # Langzhisheng (8)
+    ("Langzhisheng LS HVDEC-31618 (Dual Woofer BA)", "langzhisheng_hvdec_31618", "Langzhisheng", "Woofer", DriverType.BA,
+     141.5, 9.2, 5.0, 1700, 2.2, 52.0, 20, 2250, (9.47, 7.18, 5.80), [(1700, 6.5, 2.1)], "Langzhisheng LS HVDEC-31618 Typical (IEC 711, 1 Vrms)", 2.5, 46.0),
+    ("Langzhisheng LS EJ-30029 (Woofer/Low-Mid BA)", "langzhisheng_ej_30029", "Langzhisheng", "Woofer", DriverType.BA,
+     131.0, 26.0, 7.2, 2050, 2.3, 82.0, 22, 2700, (9.47, 7.18, 4.10), [(2050, 7.0, 2.2)], "Langzhisheng LS EJ-30029 Typical (IEC 711, 1 Vrms)", 1.5, 72.0),
+    ("Langzhisheng LS EAGQ-30783 (Dual 2-Way BA)", "langzhisheng_eagq_30783", "Langzhisheng", "Full", DriverType.BA,
+     128.5, 19.0, 3.1, 2450, 2.4, 34.0, 75, 13500, (6.30, 4.29, 6.30), [(2450, 6.5, 2.3), (9100, 4.5, 2.8)], "Langzhisheng LS EAGQ-30783 Typical (IEC 711, 1 Vrms)", 0.5, 38.0),
+    ("Langzhisheng LS EB-32257 (Full-Range BA)", "langzhisheng_eb_32257", "Langzhisheng", "Full", DriverType.BA,
+     120.5, 23.0, 2.2, 2650, 2.6, 40.0, 80, 7400, (5.2, 3.0, 2.2), [(2650, 7.0, 2.5), (6300, 3.5, 2.9)], "Langzhisheng LS EB-32257 Typical (IEC 711, 1 Vrms)", 0.0, 35.0),
+    ("Langzhisheng LS FWEK-31785 (Dual Mid/High BA)", "langzhisheng_fwek_31785", "Langzhisheng", "Tweeter", DriverType.BA,
+     124.0, 11.8, 1.4, 3500, 2.6, 30.0, 280, 17500, (5.0, 2.73, 3.9), [(3500, 7.0, 2.4), (9600, 6.0, 2.8)], "Langzhisheng LS FWEK-31785 Typical (IEC 711, 1 Vrms)", 0.0, 19.5),
+    ("Langzhisheng LS FWEK-31718 (Dual Tweeter BA)", "langzhisheng_fwek_31718", "Langzhisheng", "Tweeter", DriverType.BA,
+     121.5, 4.6, 0.55, 6200, 2.9, 23.0, 2000, 19000, (5.0, 2.73, 3.86), [(4700, 6.2, 2.5), (11200, 5.8, 2.8)], "Langzhisheng LS FWEK-31718 Typical (IEC 711, 1 Vrms)", 0.0, 7.4),
+    ("Langzhisheng LS HVEK-30095 (Tweeter BA)", "langzhisheng_hvek_30095", "Langzhisheng", "Tweeter", DriverType.BA,
+     115.5, 8.2, 0.9, 5850, 3.0, 40.0, 1850, 18000, (5.0, 2.73, 1.93), [(4300, 6.5, 2.6), (10200, 5.8, 2.8)], "Langzhisheng LS HVEK-30095 Typical (IEC 711, 1 Vrms)", 0.0, 14.2),
+    ("Langzhisheng LS ECGK-41716 (4-BA Quad Full-Range)", "langzhisheng_ecgk_41716", "Langzhisheng", "Full", DriverType.BA,
+     129.0, 11.0, 1.9, 2150, 2.2, 26.0, 20, 18500, (9.5, 7.2, 5.8), [(2150, 5.5, 2.0), (9400, 5.0, 2.6)], "Langzhisheng LS ECGK-41716 Typical (IEC 711, 1 Vrms)", 3.0, 21.0),
+
+    # Dynamic Diaphragm Variants (10 more -> 12 total)
+    ("10mm DLC Dynamic (DD)", "dd_10mm_dlc", "Generic", "Full", DriverType.DD,
+     107.5, 24.0, 0.14, 82, 1.35, 11.0, 20, 7800, (10.0, 10.0, 4.8), [(2850, 4.5, 2.1), (8200, 3.5, 2.8)], "10mm DLC DD Typical (IEC 711, 1 Vrms)", 2.8, 25.0),
+    ("10mm CNT Dynamic (DD)", "dd_10mm_cnt", "Generic", "Full", DriverType.DD,
+     106.5, 32.0, 0.16, 80, 1.45, 14.0, 20, 6500, (10.0, 10.0, 4.8), [(2700, 4.0, 2.0), (7400, 2.5, 2.8)], "10mm CNT DD Typical (IEC 711, 1 Vrms)", 3.2, 33.0),
+    ("10mm Titanium-Plated DD", "dd_10mm_ti", "Generic", "Full", DriverType.DD,
+     108.0, 16.0, 0.15, 76, 1.3, 10.0, 20, 8500, (10.0, 10.0, 4.8), [(3000, 5.0, 2.2), (8600, 4.0, 2.8)], "10mm Ti-Plated DD Typical (IEC 711, 1 Vrms)", 3.0, 17.0),
+    ("10mm Bio-Cellulose DD", "dd_10mm_bio", "Generic", "Full", DriverType.DD,
+     105.5, 32.0, 0.19, 74, 1.55, 15.0, 20, 5800, (10.0, 10.0, 4.9), [(2600, 3.8, 1.9), (6800, 2.0, 2.6)], "10mm Bio-Cellulose DD Typical (IEC 711, 1 Vrms)", 4.2, 33.0),
+    ("12mm Large Sub-Woofer DD", "dd_12mm_sub", "Generic", "Woofer", DriverType.DD,
+     108.0, 16.0, 0.24, 58, 1.5, 14.0, 18, 3200, (12.0, 12.0, 5.4), [(2400, 3.0, 1.8)], "12mm Sub-Woofer DD Typical (IEC 711, 1 Vrms)", 5.5, 17.5),
+    ("8mm Isobaric Dual DD (2DD)", "dd_8mm_isobaric", "Generic", "Woofer", DriverType.DD,
+     109.5, 12.0, 0.15, 68, 1.35, 9.0, 20, 4200, (8.2, 8.2, 6.8), [(2600, 3.5, 2.0)], "8mm Isobaric Dual DD Typical (IEC 711, 1 Vrms)", 5.0, 13.0),
+    ("9.2mm Mg-Al Alloy DD", "dd_9_2mm_mgal", "Generic", "Full", DriverType.DD,
+     106.0, 20.0, 0.14, 92, 1.3, 10.0, 22, 7500, (9.2, 9.2, 4.5), [(2900, 4.2, 2.1), (8000, 3.2, 2.8)], "9.2mm Mg-Al Alloy DD Typical (IEC 711, 1 Vrms)", 2.5, 21.0),
     ("10mm LCP Dynamic (DD)", "dd_10mm_lcp", "Generic", "Full", DriverType.DD,
      107.0, 30.0, 0.16, 78, 1.4, 14.0, 20, 6800, (10.0, 10.0, 4.8), [(2800, 4.5, 2.2), (7600, 3.0, 3.0)], "10mm LCP DD Typical (IEC 711, 1 Vrms)", 3.0, 31.0),
     ("10mm Beryllium-Coated DD", "dd_10mm_be", "Generic", "Full", DriverType.DD,
@@ -522,9 +742,21 @@ _EXTRA_SPECS = [
     ("6mm Micro Dynamic (DD)", "dd_6mm_micro", "Generic", "Full", DriverType.DD,
      101.5, 16.0, 0.08, 165, 1.2, 6.0, 35, 9500, (6.0, 6.0, 3.6), [(3200, 5.0, 2.2), (9000, 4.0, 2.8)], "6mm Micro DD Typical (IEC 711, 1 Vrms)", 1.5, 16.5),
 
-    # Micro-Planar & Bone Conduction (2 more)
+    # Planar & Micro-Planar (4 more -> 5 total)
+    ("14.5mm Full-Range Planar", "planar_14_5mm", "Generic", "Full", DriverType.PLANAR,
+     104.5, 16.0, 0.05, 400, 0.8, 1.4, 20, 24000, (14.5, 14.5, 3.6), [(2950, 4.5, 2.1), (8800, 4.0, 2.6)], "14.5mm Full-Range Planar Typical (IEC 711, 1 Vrms)", 2.0, 16.0),
+    ("12mm Compact Planar", "planar_12mm", "Generic", "Full", DriverType.PLANAR,
+     102.5, 18.0, 0.04, 520, 0.85, 1.2, 22, 22000, (12.0, 12.0, 3.2), [(3100, 4.5, 2.1), (9200, 3.8, 2.6)], "12mm Compact Planar Typical (IEC 711, 1 Vrms)", 1.5, 18.0),
+    ("10mm Mini Planar", "planar_10mm", "Generic", "Mid", DriverType.PLANAR,
+     103.5, 15.5, 0.04, 680, 0.85, 1.1, 35, 23000, (10.0, 10.0, 2.8), [(3300, 4.2, 2.1), (10500, 4.2, 2.6)], "10mm Mini Planar Typical (IEC 711, 1 Vrms)", 0.5, 15.5),
     ("6mm Micro-Planar (SPD)", "micro_planar_6mm", "Generic", "Tweeter", DriverType.PLANAR,
      105.0, 16.0, 0.04, 1200, 0.9, 1.2, 1500, 24000, (6.2, 6.2, 2.4), [(4500, 3.5, 2.0), (12000, 4.5, 2.4)], "6mm Micro-Planar Typical (IEC 711, 1 Vrms)", 0.0, 16.0),
+
+    # Bone Conduction (3 total)
+    ("10mm Magnetic Coil BCD (Low/Mid)", "bcd_10mm_coil", "Generic", "Woofer", DriverType.BCD,
+     100.0, 18.0, 0.25, 280, 1.6, 12.0, 60, 2200, (10.0, 10.0, 3.2), [(280, 4.5, 1.7), (900, 3.5, 2.0)], "10mm Magnetic Coil BCD Typical (1 Vrms)", 2.0, 19.5),
+    ("Piezo Multi-Layer BCD (Mid/High)", "bcd_piezo_multilayer", "Generic", "Mid", DriverType.BCD,
+     97.0, 52.0, 0.15, 1400, 2.1, 20.0, 400, 8500, (9.0, 5.0, 2.2), [(1400, 4.0, 1.9), (4200, 5.0, 2.3)], "Piezo Multi-Layer BCD Typical (1 Vrms)", 0.0, 55.0),
     ("Sonion BCD / Piezo (Bone Conduction)", "sonion_bcd_piezo", "Sonion", "Mid", DriverType.BCD,
      98.0, 45.0, 0.2, 950, 2.0, 18.0, 180, 6000, (8.4, 5.4, 2.6), [(850, 4.5, 1.8), (2800, 5.5, 2.4)], "Typical BCD / Piezo Contact Model (1 Vrms)", 0.0, 48.0),
 ]
@@ -552,7 +784,15 @@ def filter_driver_preset_names(category: str = "All", query: str = "") -> list[s
                 continue
             elif cat == "Bellsing" and spec.manufacturer != "Bellsing":
                 continue
+            elif cat == "Langzhisheng" and spec.manufacturer != "Langzhisheng":
+                continue
             elif cat == "Dynamic (DD)" and spec.driver_type != DriverType.DD:
+                continue
+            elif cat == "Planar" and spec.driver_type != DriverType.PLANAR:
+                continue
+            elif cat == "EST / MEMS / Piezo" and spec.driver_type != DriverType.EST:
+                continue
+            elif cat == "BCD" and spec.driver_type != DriverType.BCD:
                 continue
             elif cat == "Planar / EST / BCD" and spec.driver_type not in {
                 DriverType.PLANAR, DriverType.EST, DriverType.BCD
@@ -564,7 +804,15 @@ def filter_driver_preset_names(category: str = "All", query: str = "") -> list[s
                 continue
             elif cat == "Tweeter" and spec.role not in {"Tweeter", "Super-Tweeter"}:
                 continue
-        if q and q not in name.lower() and q not in spec.manufacturer.lower() and q not in spec.role.lower():
+            elif cat == "Super-Tweeter" and spec.role != "Super-Tweeter":
+                continue
+        if (
+            q
+            and q not in name.lower()
+            and q not in spec.manufacturer.lower()
+            and q not in spec.role.lower()
+            and q not in spec.driver_type.value.lower()
+        ):
             continue
         out.append(name)
     return out

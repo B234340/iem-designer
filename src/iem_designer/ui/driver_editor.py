@@ -123,14 +123,19 @@ class DriverEditorWidget(QWidget):
             "Knowles",
             "Sonion",
             "Bellsing",
+            "Langzhisheng",
             "Dynamic (DD)",
+            "Planar",
+            "EST / MEMS / Piezo",
+            "BCD",
             "Planar / EST / BCD",
             "Woofer",
             "Mid / Full",
             "Tweeter",
+            "Super-Tweeter",
         ])
         self.edit_driver_search = QLineEdit()
-        self.edit_driver_search.setPlaceholderText("型番で検索 (例: 30017, 38D, LCP)...")
+        self.edit_driver_search.setPlaceholderText("型番・方式で検索 (例: 30017, EST65, DLC, MEMS)...")
         self.combo_driver_cat.currentTextChanged.connect(self._refresh_driver_preset_list)
         self.edit_driver_search.textChanged.connect(self._refresh_driver_preset_list)
         filter_row.addWidget(self.combo_driver_cat)
@@ -926,6 +931,7 @@ class DriverPickerDialog(QDialog):
             "Knowles",
             "Sonion",
             "Bellsing",
+            "Langzhisheng",
             "Dynamic (DD)",
             "Planar / EST / BCD",
             "Woofer",

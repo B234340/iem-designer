@@ -2,18 +2,60 @@
 
 import numpy as np
 
-from iem_designer.data import DRIVER_PRESETS, filter_driver_preset_names, get_driver_preset
+from iem_designer.data import (
+    DRIVER_PRESETS,
+    create_iem_preset,
+    damper_names,
+    filter_driver_preset_names,
+    get_damper_resistance,
+    get_driver_preset,
+)
+from iem_designer.data.presets import IEM_PRESET_NAMES
 from iem_designer.engine.circuit import driver_impedance
-from iem_designer.engine.synthesizer import base_driver_response, minimum_phase_from_magnitude
+from iem_designer.engine.synthesizer import base_driver_response, minimum_phase_from_magnitude, simulate_project
 
 
 def test_database_size_and_filter_helpers():
-    assert len(DRIVER_PRESETS) >= 40
-    assert len(filter_driver_preset_names("Knowles")) >= 15
-    assert len(filter_driver_preset_names("Sonion")) >= 12
-    assert len(filter_driver_preset_names("Bellsing")) >= 3
+    assert len(DRIVER_PRESETS) >= 85
+    assert len(filter_driver_preset_names("Knowles")) >= 24
+    assert len(filter_driver_preset_names("Sonion")) >= 20
+    assert len(filter_driver_preset_names("Bellsing")) >= 8
+    assert len(filter_driver_preset_names("Langzhisheng")) >= 8
+    assert len(filter_driver_preset_names("Dynamic (DD)")) >= 10
+    assert len(filter_driver_preset_names("Planar")) >= 5
+    assert len(filter_driver_preset_names("EST / MEMS / Piezo")) >= 5
+    assert len(filter_driver_preset_names("BCD")) >= 3
+    assert len(filter_driver_preset_names("Super-Tweeter")) >= 6
     assert any("30017" in n for n in filter_driver_preset_names("All", "30017"))
     assert any("LCP" in n for n in filter_driver_preset_names("Dynamic (DD)", "LCP"))
+    assert any("xmems" in n.lower() for n in filter_driver_preset_names("All", "mems"))
+    for model in (
+        "GQ-30783-000",
+        "SWFK-32625",
+        "EST65QB02",
+        "CI-30120",
+        "ED-29689",
+        "SWFK-31736",
+        "CI-22955",
+        "TWFK-30017",
+        "HVDEC-31618",
+        "EAGQ-30783",
+        "FWEK-31718",
+        "ECGK-41716",
+    ):
+        assert any(model.lower() in n.lower() for n in filter_driver_preset_names("All", model)), f"Missing {model}"
+
+
+def test_dampers_and_iem_presets():
+    names = damper_names()
+    assert len(names) >= 12
+    assert all(get_damper_resistance(n) >= 0.0 for n in names)
+
+    assert len(IEM_PRESET_NAMES) >= 10
+    for preset_name in IEM_PRESET_NAMES:
+        proj = create_iem_preset(preset_name)
+        res = simulate_project(proj)
+        assert np.all(np.isfinite(res.total_spl_db)), f"{preset_name} produced non-finite SPL"
 
 
 def test_all_presets_have_valid_fr_and_z_tables():
