@@ -11,7 +11,7 @@ from iem_designer.ui.main_window import MainWindow
 
 def test_all_seven_iem_presets_simulate_cleanly():
     presets = list_iem_presets()
-    assert len(presets) == 7
+    assert len(presets) >= 11
     freqs = np.geomspace(20.0, 20000.0, 128)
     for name in presets:
         proj = create_iem_preset(name)

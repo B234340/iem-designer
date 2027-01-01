@@ -85,6 +85,16 @@ class ShellPanel(QWidget):
         for p in (self.plot_xy, self.plot_xz, self.plot_yz):
             p.setAspectLocked(True)
             p.showGrid(x=True, y=True, alpha=0.2)
+        _shell_brush = pg.mkBrush(100, 116, 139, 95)
+        self._shell_scatter_xy = pg.ScatterPlotItem(pen=None, symbol="o", size=2, brush=_shell_brush, pxMode=True)
+        self._shell_scatter_xz = pg.ScatterPlotItem(pen=None, symbol="o", size=2, brush=_shell_brush, pxMode=True)
+        self._shell_scatter_yz = pg.ScatterPlotItem(pen=None, symbol="o", size=2, brush=_shell_brush, pxMode=True)
+        self.plot_xy.addItem(self._shell_scatter_xy)
+        self.plot_xz.addItem(self._shell_scatter_xz)
+        self.plot_yz.addItem(self._shell_scatter_yz)
+        self._plotted_shell_id: Optional[tuple] = None
+        self._drv_box_items: list[tuple] = []
+        self._drv_route_items: list[tuple] = []
         ortho_lay.addWidget(self.view_widget)
         cad_layout.addWidget(CollapsibleSection("3面図 (XY / XZ / YZ) を表示", ortho_wrap, collapsed=True))
         layout.addWidget(cad_group)
@@ -236,7 +246,7 @@ class ShellPanel(QWidget):
             self.lbl_info.setText("シェル未読込")
         self._refresh_views_and_audit()
 
-    def refresh_layout_only(self) -> None:
+    def refresh_layout_only(self, audit=None) -> None:
         """Refresh driver combo labels, ortho overlay, and audit without re-parsing STEP/STL."""
         prev_idx = self.combo_ch.currentIndex()
         self._updating = True
@@ -249,7 +259,7 @@ class ShellPanel(QWidget):
         self._updating = False
         self._load_selected_placement(self.combo_ch.currentIndex())
         self._update_nozzle_normal_label()
-        self._refresh_views_and_audit()
+        self._refresh_views_and_audit(audit=audit)
 
     def _update_nozzle_normal_label(self) -> None:
         raw = getattr(self._project.shell, "nozzle_normal_mm", None) or [-0.196, 0.0008, 0.9806]
@@ -319,37 +329,47 @@ class ShellPanel(QWidget):
         if not self.load_cad_file(path):
             QMessageBox.warning(self, "読込失敗", "STEP / STL ファイルを解析できませんでした。")
 
-    def _refresh_views_and_audit(self) -> None:
-        for p in (self.plot_xy, self.plot_xz, self.plot_yz):
-            p.clear()
+    def _refresh_views_and_audit(self, audit=None) -> None:
+        shell_id = (
+            (self._shell_summary.get("path"), self._shell_summary.get("triangle_count"))
+            if self._shell_summary is not None
+            else None
+        )
+        if shell_id != self._plotted_shell_id:
+            self._plotted_shell_id = shell_id
+            if self._shell_summary is not None:
+                s = self._shell_summary
+                dx, dy, dz = s["dimensions_mm"]
+                if s["format"] == "step":
+                    solids = ", ".join(s.get("solid_names") or []) or "(unnamed)"
+                    id_txt = (
+                        f"{s['suggested_nozzle_id_mm']:.2f} mm"
+                        if s.get("suggested_nozzle_id_mm") is not None
+                        else "n/a"
+                    )
+                    self.lbl_info.setText(
+                        f"STEP | {solids}\n"
+                        f"外形: {dx:.1f} × {dy:.1f} × {dz:.1f} mm | 検出ノズル内径: {id_txt}"
+                    )
+                else:
+                    self.lbl_info.setText(
+                        f"{s['format'].upper()} | {s['triangle_count']:,} tris | "
+                        f"{dx:.1f} × {dy:.1f} × {dz:.1f} mm"
+                    )
 
-        if self._shell_summary is not None:
-            s = self._shell_summary
-            dx, dy, dz = s["dimensions_mm"]
-            if s["format"] == "step":
-                solids = ", ".join(s.get("solid_names") or []) or "(unnamed)"
-                id_txt = (
-                    f"{s['suggested_nozzle_id_mm']:.2f} mm"
-                    if s.get("suggested_nozzle_id_mm") is not None
-                    else "n/a"
-                )
-                self.lbl_info.setText(
-                    f"STEP | {solids}\n"
-                    f"外形: {dx:.1f} × {dy:.1f} × {dz:.1f} mm | 検出ノズル内径: {id_txt}"
-                )
+                pts: np.ndarray = s["sample_points"]
+                step = max(len(pts) // 1200, 1)
+                pts_d = pts[::step]
+                self._shell_scatter_xy.setData(pts_d[:, 0], pts_d[:, 1])
+                self._shell_scatter_xz.setData(pts_d[:, 0], pts_d[:, 2])
+                self._shell_scatter_yz.setData(pts_d[:, 1], pts_d[:, 2])
             else:
-                self.lbl_info.setText(
-                    f"{s['format'].upper()} | {s['triangle_count']:,} tris | "
-                    f"{dx:.1f} × {dy:.1f} × {dz:.1f} mm"
-                )
-
-            pts: np.ndarray = s["sample_points"]
-            brush = pg.mkBrush(100, 116, 139, 95)
-            self.plot_xy.plot(pts[:, 0], pts[:, 1], pen=None, symbol="o", symbolSize=2, symbolBrush=brush)
-            self.plot_xz.plot(pts[:, 0], pts[:, 2], pen=None, symbol="o", symbolSize=2, symbolBrush=brush)
-            self.plot_yz.plot(pts[:, 1], pts[:, 2], pen=None, symbol="o", symbolSize=2, symbolBrush=brush)
+                self._shell_scatter_xy.setData([], [])
+                self._shell_scatter_xz.setData([], [])
+                self._shell_scatter_yz.setData([], [])
 
         nx, ny, nz = (self._project.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3]
+        active_idx = 0
         for idx, ch in enumerate(self._project.channels):
             if not ch.enabled:
                 continue
@@ -359,14 +379,37 @@ class ShellPanel(QWidget):
             cx, cy, cz = ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm
             hx, hy, hz = ch.driver.pkg_length_mm * 0.5, ch.driver.pkg_width_mm * 0.5, ch.driver.pkg_height_mm * 0.5
 
-            self.plot_xy.plot([cx - hx, cx + hx, cx + hx, cx - hx, cx - hx], [cy - hy, cy - hy, cy + hy, cy + hy, cy - hy], pen=pen)
-            self.plot_xz.plot([cx - hx, cx + hx, cx + hx, cx - hx, cx - hx], [cz - hz, cz - hz, cz + hz, cz + hz, cz - hz], pen=pen)
-            self.plot_yz.plot([cy - hy, cy + hy, cy + hy, cy - hy, cy - hy], [cz - hz, cz - hz, cz + hz, cz + hz, cz - hz], pen=pen)
-            self.plot_xy.plot([cx, nx], [cy, ny], pen=route_pen)
-            self.plot_xz.plot([cx, nx], [cz, nz], pen=route_pen)
-            self.plot_yz.plot([cy, ny], [cz, nz], pen=route_pen)
+            if active_idx >= len(self._drv_box_items):
+                self._drv_box_items.append((
+                    self.plot_xy.plot(pen=pen),
+                    self.plot_xz.plot(pen=pen),
+                    self.plot_yz.plot(pen=pen),
+                ))
+                self._drv_route_items.append((
+                    self.plot_xy.plot(pen=route_pen),
+                    self.plot_xz.plot(pen=route_pen),
+                    self.plot_yz.plot(pen=route_pen),
+                ))
+            bxy, bxz, byz = self._drv_box_items[active_idx]
+            rxy, rxz, ryz = self._drv_route_items[active_idx]
+            bxy.setPen(pen); bxz.setPen(pen); byz.setPen(pen)
+            rxy.setPen(route_pen); rxz.setPen(route_pen); ryz.setPen(route_pen)
+            bxy.setData([cx - hx, cx + hx, cx + hx, cx - hx, cx - hx], [cy - hy, cy - hy, cy + hy, cy + hy, cy - hy])
+            bxz.setData([cx - hx, cx + hx, cx + hx, cx - hx, cx - hx], [cz - hz, cz - hz, cz + hz, cz + hz, cz - hz])
+            byz.setData([cy - hy, cy + hy, cy + hy, cy - hy, cy - hy], [cz - hz, cz - hz, cz + hz, cz + hz, cz - hz])
+            rxy.setData([cx, nx], [cy, ny])
+            rxz.setData([cx, nx], [cz, nz])
+            ryz.setData([cy, ny], [cz, nz])
+            for it in (bxy, bxz, byz, rxy, rxz, ryz):
+                it.show()
+            active_idx += 1
 
-        audit = audit_driver_layout(self._project, self._shell_summary)
+        for k in range(active_idx, len(self._drv_box_items)):
+            for it in (*self._drv_box_items[k], *self._drv_route_items[k]):
+                it.hide()
+
+        if audit is None:
+            audit = audit_driver_layout(self._project, self._shell_summary)
         lines = ["状態: OK (干渉なし)"] if not audit.warnings else list(audit.warnings)
         for ch in self._project.channels:
             if ch.id in audit.channel_bore_lengths_mm:

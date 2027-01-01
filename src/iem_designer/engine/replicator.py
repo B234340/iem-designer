@@ -1,5 +1,6 @@
 """IEM Replicator: reverse-engineer crossover RLC, gain, bore length, and dampers from a target FR."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import threading
 from typing import Callable, Iterable, Optional
@@ -7,6 +8,10 @@ from typing import Callable, Iterable, Optional
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks
+
+_HF_RESIDUAL_CTX_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+_HF_RESIDUAL_CTX_LOCK = threading.Lock()
+_MAX_HF_RESIDUAL_CTX_CACHE = 32
 
 from iem_designer.data.dampers import KNOWLES_DAMPERS
 from iem_designer.data.presets import create_iem_preset
@@ -204,44 +209,88 @@ def build_hf_peak_aware_residuals(
     if not high_freq_focus:
         return err
 
-    log2_f = np.log2(np.maximum(f, 1.0))
+    n_f = int(f.shape[0])
+    ctx_key = (
+        n_f,
+        float(f[0]) if n_f else 0.0,
+        float(f[-1]) if n_f else 0.0,
+        float(r[0]) if n_f else 0.0,
+        float(r[n_f // 2]) if n_f else 0.0,
+        float(r[-1]) if n_f else 0.0,
+        round(float(np.sum(r)), 4) if n_f else 0.0,
+        tuple((int(pk["idx"]), round(float(pk["freq_hz"]), 2)) for pk in ref_peaks[:6]),
+    )
+    with _HF_RESIDUAL_CTX_LOCK:
+        ctx = _HF_RESIDUAL_CTX_CACHE.get(ctx_key)
+        if ctx is not None:
+            _HF_RESIDUAL_CTX_CACHE.move_to_end(ctx_key)
 
-    # Perceptual frequency weights: boost 2–8 kHz ear-sensitive zone and 8–16 kHz treble
-    weights = np.ones_like(f)
-    weights[(f >= 2000.0) & (f <= 8000.0)] = 2.0
-    weights[f > 8000.0] = 1.7
+    if ctx is None:
+        log2_f = np.log2(np.maximum(f, 1.0))
 
-    # Boost Gaussian neighborhood around every detected >2 kHz reference peak
-    for pk in ref_peaks[:6]:
-        pk_log2 = float(np.log2(max(pk["freq_hz"], 1.0)))
-        weights = weights + 1.8 * np.exp(-0.5 * ((log2_f - pk_log2) / 0.10) ** 2)
+        # Perceptual frequency weights: boost 2–8 kHz ear-sensitive zone and 8–16 kHz treble
+        weights = np.ones_like(f)
+        weights[(f >= 2000.0) & (f <= 8000.0)] = 2.0
+        weights[f > 8000.0] = 1.7
 
-    # Also boost prominent >2 kHz troughs (anti-resonances)
-    hf_idx = np.nonzero((f >= 2000.0) & (f <= 16000.0))[0]
-    if hf_idx.size >= 5:
-        troughs, _ = find_peaks(-r[hf_idx], prominence=2.0, distance=max(hf_idx.size // 25, 2))
-        for tr_loc in troughs[:4]:
-            tr_log2 = float(log2_f[int(hf_idx[int(tr_loc)])])
-            weights = weights + 1.1 * np.exp(-0.5 * ((log2_f - tr_log2) / 0.10) ** 2)
+        # Boost Gaussian neighborhood around every detected >2 kHz reference peak
+        for pk in ref_peaks[:6]:
+            pk_log2 = float(np.log2(max(pk["freq_hz"], 1.0)))
+            weights = weights + 1.8 * np.exp(-0.5 * ((log2_f - pk_log2) / 0.10) ** 2)
 
-    parts: list[np.ndarray] = [weights * err]
+        # Also boost prominent >2 kHz troughs (anti-resonances)
+        hf_idx = np.nonzero((f >= 2000.0) & (f <= 16000.0))[0]
+        if hf_idx.size >= 5:
+            troughs, _ = find_peaks(-r[hf_idx], prominence=2.0, distance=max(hf_idx.size // 25, 2))
+            for tr_loc in troughs[:4]:
+                tr_log2 = float(log2_f[int(hf_idx[int(tr_loc)])])
+                weights = weights + 1.1 * np.exp(-0.5 * ((log2_f - tr_log2) / 0.10) ** 2)
+
+        if hf_idx.size >= 3:
+            inv_dlog2 = 0.95 / np.maximum(np.diff(log2_f[hf_idx]), 1e-4)
+            dr_hf = np.diff(r[hf_idx])
+        else:
+            inv_dlog2 = None
+            dr_hf = None
+
+        peak_specs: list[tuple[int, float, Optional[np.ndarray], Optional[np.ndarray], float]] = []
+        for pk in ref_peaks[:5]:
+            idx_pk = int(pk["idx"])
+            pk_log2 = float(log2_f[idx_pk])
+            win = np.abs(log2_f - pk_log2) <= 0.22
+            if np.count_nonzero(win) >= 3:
+                win_idx = np.nonzero(win)[0]
+                log2_win = log2_f[win_idx]
+                c_ref = _softmax_centroid_log2(log2_win, r[win_idx], temp_db=1.5)
+                peak_specs.append((idx_pk, float(r[idx_pk]), win_idx, log2_win, c_ref))
+            else:
+                peak_specs.append((idx_pk, float(r[idx_pk]), None, None, 0.0))
+
+        ctx = {
+            "weights": weights,
+            "hf_idx": hf_idx,
+            "inv_dlog2": inv_dlog2,
+            "dr_hf": dr_hf,
+            "peak_specs": peak_specs,
+        }
+        with _HF_RESIDUAL_CTX_LOCK:
+            _HF_RESIDUAL_CTX_CACHE[ctx_key] = ctx
+            if len(_HF_RESIDUAL_CTX_CACHE) > _MAX_HF_RESIDUAL_CTX_CACHE:
+                _HF_RESIDUAL_CTX_CACHE.popitem(last=False)
+
+    parts: list[np.ndarray] = [ctx["weights"] * err]
 
     # Log-frequency slope residual over >= 2 kHz to align peak/dip zero-crossings
-    if hf_idx.size >= 3:
-        dlog2 = np.maximum(np.diff(log2_f[hf_idx]), 1e-4)
-        slope_err = (np.diff(s[hf_idx]) - np.diff(r[hf_idx])) / dlog2
-        parts.append(0.95 * slope_err)
+    inv_dlog2 = ctx["inv_dlog2"]
+    if inv_dlog2 is not None:
+        parts.append((np.diff(s[ctx["hf_idx"]]) - ctx["dr_hf"]) * inv_dlog2)
 
     # Explicit per-peak height & differentiable centroid shift residuals
     peak_extras: list[float] = []
-    for pk in ref_peaks[:5]:
-        idx_pk = int(pk["idx"])
-        pk_log2 = float(log2_f[idx_pk])
-        peak_extras.append(2.5 * float(s[idx_pk] - r[idx_pk]))
-        win = np.abs(log2_f - pk_log2) <= 0.22
-        if np.count_nonzero(win) >= 3:
-            c_sim = _softmax_centroid_log2(log2_f[win], s[win], temp_db=1.5)
-            c_ref = _softmax_centroid_log2(log2_f[win], r[win], temp_db=1.5)
+    for idx_pk, r_pk, win_idx, log2_win, c_ref in ctx["peak_specs"]:
+        peak_extras.append(2.5 * float(s[idx_pk] - r_pk))
+        if win_idx is not None and log2_win is not None:
+            c_sim = _softmax_centroid_log2(log2_win, s[win_idx], temp_db=1.5)
             peak_extras.append(18.0 * (c_sim - c_ref))
     if peak_extras:
         parts.append(np.asarray(peak_extras, dtype=float))
@@ -705,6 +754,7 @@ def replicate_iem_from_fr(
     allowed = _normalize_allowed_components(allowed_components)
 
     freqs = np.geomspace(40.0, 16000.0, 200)
+    opt_freqs = np.geomspace(40.0, 16000.0, 140)
     rf = np.asarray(ref_freqs, dtype=float)
     rd = np.asarray(ref_db, dtype=float)
     order = np.argsort(rf)
@@ -717,6 +767,8 @@ def replicate_iem_from_fr(
     level_shift = float(init_res.total_spl_db[idx_1k] - ref_interp[idx_1k])
     ref_aligned = ref_interp + level_shift
     ref_peaks = detect_high_freq_peaks(freqs, ref_aligned, f_min=2000.0, f_max=16000.0)
+    opt_ref_aligned = np.interp(np.log10(opt_freqs), np.log10(freqs), ref_aligned)
+    opt_ref_peaks = detect_high_freq_peaks(opt_freqs, opt_ref_aligned, f_min=2000.0, f_max=16000.0)
     init_err = init_res.total_spl_db - ref_aligned
     initial_rmse = float(np.sqrt(np.mean(init_err * init_err)))
     m_mid_init = (freqs >= 200.0) & (freqs <= 4000.0)
@@ -777,7 +829,17 @@ def replicate_iem_from_fr(
                     if zv.size > 0:
                         rv = np.concatenate([rv, zv])
                     return rv
-                c_sol = least_squares(_c_res, np.asarray(c_x0, dtype=float), bounds=(np.asarray(c_lb, dtype=float), np.asarray(c_ub, dtype=float)), method="trf", max_nfev=25)
+                c_sol = least_squares(
+                    _c_res,
+                    np.asarray(c_x0, dtype=float),
+                    bounds=(np.asarray(c_lb, dtype=float), np.asarray(c_ub, dtype=float)),
+                    method="trf",
+                    x_scale="jac",
+                    ftol=3e-4,
+                    xtol=3e-4,
+                    gtol=3e-4,
+                    max_nfev=25,
+                )
                 _apply_decision_vec(c_sol.x, c_specs, cproj)
                 nfev_loc = int(c_sol.nfev)
             cr = simulate_project(cproj, freqs=coarse_f)
@@ -896,9 +958,9 @@ def replicate_iem_from_fr(
         def _b_res(vec: np.ndarray) -> np.ndarray:
             _check_cancel(cancel_event)
             _apply_decision_vec(vec, b_specs, proj_branch)
-            r = simulate_project(proj_branch, freqs=freqs)
-            r_al = _align_sim_to_ref_global(freqs, r.total_spl_db, ref_aligned)
-            rv = build_hf_peak_aware_residuals(freqs, r_al, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
+            r = simulate_project(proj_branch, freqs=opt_freqs)
+            r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
+            rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
             if phase_coherence_focus:
                 pv = build_phase_coherence_residuals(r, weight=1.0)
                 if pv.size > 0:
@@ -907,10 +969,20 @@ def replicate_iem_from_fr(
             if zv.size > 0:
                 rv = np.concatenate([rv, zv])
             if not allow_virtual_gain:
-                rv = np.concatenate([rv, build_passive_regularization_residual(proj_branch, r, freqs, init_mid_spl_db)])
+                rv = np.concatenate([rv, build_passive_regularization_residual(proj_branch, r, opt_freqs, init_mid_spl_db)])
             return rv
 
-        b_sol = least_squares(_b_res, x0=x0_a, bounds=(lb_a, ub_a), method="trf", max_nfev=nfev_lim)
+        b_sol = least_squares(
+            _b_res,
+            x0=x0_a,
+            bounds=(lb_a, ub_a),
+            method="trf",
+            x_scale="jac",
+            ftol=1e-4,
+            xtol=1e-4,
+            gtol=1e-4,
+            max_nfev=nfev_lim,
+        )
         _apply_decision_vec(b_sol.x, b_specs, proj_branch)
         return proj_branch, b_specs, b_sol.x.copy(), lb_a, ub_a, float(b_sol.cost), int(b_sol.nfev)
 
@@ -934,15 +1006,17 @@ def replicate_iem_from_fr(
         else:
             work, specs, best_x, lb_arr, ub_arr, best_cost, _ = upg_res
 
-        # Parallel deterministic perturbed multi-start restarts
+        # Parallel deterministic perturbed multi-start restarts (fewer restarts if already well-fitted)
         _check_cancel(cancel_event)
         _emit("Stage 2: 多点リスタートで局所解を回避中...")
         span = ub_arr - lb_arr
         rng = np.random.default_rng(42)
-        restart_nfev = max(min(max_nfev // 2, 40), 20)
+        est_rmse = float(np.sqrt(2.0 * best_cost / max(opt_freqs.size, 1)))
+        n_restarts = 1 if est_rmse < 0.75 else 2
+        restart_nfev = max(min(max_nfev // 3, 28), 16) if est_rmse < 0.75 else max(min(max_nfev // 2, 40), 20)
         pert_starts = [
             np.clip(best_x + rng.normal(0.0, 0.10, size=best_x.shape) * span, lb_arr, ub_arr)
-            for _ in range(2)
+            for _ in range(n_restarts)
         ]
         if parallel:
             with ThreadPoolExecutor(max_workers=2) as ex:
@@ -993,9 +1067,9 @@ def replicate_iem_from_fr(
                 def _n_res(vec):
                     _check_cancel(cancel_event)
                     _apply_decision_vec(vec, n_specs, notch_backup)
-                    r = simulate_project(notch_backup, freqs=freqs)
-                    r_al = _align_sim_to_ref_global(freqs, r.total_spl_db, ref_aligned)
-                    rv = build_hf_peak_aware_residuals(freqs, r_al, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
+                    r = simulate_project(notch_backup, freqs=opt_freqs)
+                    r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
+                    rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
                     if phase_coherence_focus:
                         pv = build_phase_coherence_residuals(r, weight=1.0)
                         if pv.size > 0:
@@ -1004,9 +1078,19 @@ def replicate_iem_from_fr(
                     if zv.size > 0:
                         rv = np.concatenate([rv, zv])
                     if not allow_virtual_gain:
-                        rv = np.concatenate([rv, build_passive_regularization_residual(notch_backup, r, freqs, init_mid_spl_db)])
+                        rv = np.concatenate([rv, build_passive_regularization_residual(notch_backup, r, opt_freqs, init_mid_spl_db)])
                     return rv
-                n_sol = least_squares(_n_res, x0=np.asarray(n_x0, dtype=float), bounds=(np.asarray(n_lb, dtype=float), np.asarray(n_ub, dtype=float)), method="trf", max_nfev=max(min(max_nfev // 2, 45), 25))
+                n_sol = least_squares(
+                    _n_res,
+                    x0=np.asarray(n_x0, dtype=float),
+                    bounds=(np.asarray(n_lb, dtype=float), np.asarray(n_ub, dtype=float)),
+                    method="trf",
+                    x_scale="jac",
+                    ftol=1e-4,
+                    xtol=1e-4,
+                    gtol=1e-4,
+                    max_nfev=max(min(max_nfev // 2, 45), 25),
+                )
                 _apply_decision_vec(n_sol.x, n_specs, notch_backup)
                 total_nfev += int(n_sol.nfev)
                 if float(n_sol.cost) < best_cost:
@@ -1063,9 +1147,9 @@ def replicate_iem_from_fr(
             def _p_res(vec):
                 _check_cancel(cancel_event)
                 _apply_decision_vec(vec, p_specs, work)
-                r = simulate_project(work, freqs=freqs)
-                r_al = _align_sim_to_ref_global(freqs, r.total_spl_db, ref_aligned)
-                rv = build_hf_peak_aware_residuals(freqs, r_al, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
+                r = simulate_project(work, freqs=opt_freqs)
+                r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
+                rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
                 if phase_coherence_focus:
                     pv = build_phase_coherence_residuals(r, weight=1.0)
                     if pv.size > 0:
@@ -1074,9 +1158,19 @@ def replicate_iem_from_fr(
                 if zv.size > 0:
                     rv = np.concatenate([rv, zv])
                 if not allow_virtual_gain:
-                    rv = np.concatenate([rv, build_passive_regularization_residual(work, r, freqs, init_mid_spl_db)])
+                    rv = np.concatenate([rv, build_passive_regularization_residual(work, r, opt_freqs, init_mid_spl_db)])
                 return rv
-            p_sol = least_squares(_p_res, x0=np.asarray(p_x0, dtype=float), bounds=(np.asarray(p_lb, dtype=float), np.asarray(p_ub, dtype=float)), method="trf", max_nfev=30)
+            p_sol = least_squares(
+                _p_res,
+                x0=np.asarray(p_x0, dtype=float),
+                bounds=(np.asarray(p_lb, dtype=float), np.asarray(p_ub, dtype=float)),
+                method="trf",
+                x_scale="jac",
+                ftol=1e-4,
+                xtol=1e-4,
+                gtol=1e-4,
+                max_nfev=30,
+            )
             _apply_decision_vec(p_sol.x, p_specs, work)
             total_nfev += int(p_sol.nfev)
             for ch in work.channels:
@@ -1183,9 +1277,9 @@ def replicate_iem_with_3d_layout(
         ref_db=ref_db,
         optimize_bores=optimize_bores,
         optimize_dampers=optimize_dampers,
-        snap_series=snap_series,
-        snap_dampers=snap_dampers,
-        max_nfev=max_nfev,
+        snap_series=None if shell_summary is not None else snap_series,
+        snap_dampers=False if shell_summary is not None else snap_dampers,
+        max_nfev=max(min(max_nfev, 65), 40) if shell_summary is not None else max_nfev,
         high_freq_focus=high_freq_focus,
         phase_coherence_focus=phase_coherence_focus,
         comprehensive=comprehensive,
@@ -1315,6 +1409,8 @@ def recommend_driver_architecture(
     candidates = [
         ("3-Way Hybrid (1DD + 2BA)", 60.0 + sub_bass * 1.6 + (2.0 if air_ext < 0 else 0.0), "Strong DD sub-bass + crisp BA mids/highs."),
         ("Tribrid Flagship (10mm Be DD + 2389 + EST65DA01)", 58.0 + sub_bass * 1.4 + air_ext * 2.2, "Best ultra-high extension with EST + dynamic bass."),
+        ("Quadbrid Flagship (10mm DLC DD + GQ + EST65QB02 + BCD)", 57.5 + sub_bass * 1.3 + air_ext * 2.4 + (1.5 if upper_mid > 4.0 else 0.0), "Flagship DLC DD + dual 2-way BA + quad EST + bone conduction."),
+        ("Knowles Studio 4-Way (CI-30120 + GQ-30783 + SWFK-32625)", 62.5 + (2.5 if abs(sub_bass) < 4.5 else -1.0) + (1.0 if air_ext > -2.0 else 0.0), "Reference Knowles 4-way monitor tuning with crisp dual tweeter."),
         ("Classic 3-BA Reference (CI + ED + WBFK)", 64.0 - abs(sub_bass - 4.0) * 1.1 + upper_mid * 0.4, "Classic balanced multi-BA reference clarity."),
         ("4-BA Studio Monitor (HODVTEC + ED + TWFK)", 63.0 + (3.0 if abs(sub_bass) < 4.5 else -1.5), "Neutral studio target with high-headroom dual woofer."),
         ("Sonion Warm 3-Way (38D1XJ + 26A005 + E50DT)", 61.0 + sub_bass * 1.2 + (2.5 if sub_bass > 5.0 else 0.0), "Warm musical U-shape balance with dual Sonion drivers."),

@@ -248,6 +248,8 @@ class PlotPanel(QWidget):
         self._channel_z_curves: dict[str, pg.PlotDataItem] = {}
         self._measured_curves: dict[str, pg.PlotDataItem] = {}
         self._sweep_curves: dict[str, pg.PlotDataItem] = {}
+        self._last_top_mode: Optional[int] = None
+        self._last_bot_mode: Optional[int] = None
 
         # Hide secondary Z plot by default so FR gets maximum vertical breathing room
         self.z_plot.setVisible(False)
@@ -392,7 +394,33 @@ class PlotPanel(QWidget):
         top_mode = self.combo_top_mode.currentIndex()
         bot_mode = self.combo_bot_mode.currentIndex()
 
-        self._clear_dynamic_curves()
+        if top_mode != self._last_top_mode or bot_mode != self._last_bot_mode:
+            self._clear_dynamic_curves()
+            self._last_top_mode = top_mode
+            self._last_bot_mode = bot_mode
+        else:
+            # Remove stale measured/sweep/channel curves only if keys changed
+            active_m = set(self._last_measurements.keys())
+            for k in list(self._measured_curves.keys()):
+                if k not in active_m:
+                    item = self._measured_curves.pop(k)
+                    self.fr_legend.removeItem(item)
+                    self.fr_plot.removeItem(item)
+            active_s = set(self._sweep_overlays.keys())
+            for k in list(self._sweep_curves.keys()):
+                if k not in active_s:
+                    item = self._sweep_curves.pop(k)
+                    self.fr_legend.removeItem(item)
+                    self.fr_plot.removeItem(item)
+            active_fr_keys = set(res.channel_spl_db.keys()) if (top_mode == 0 and self.chk_show_drivers.isChecked()) else (
+                set(res.channel_acoustic_db.keys()) if top_mode == 2 else set()
+            )
+            for k in list(self._channel_fr_curves.keys()):
+                if k not in active_fr_keys:
+                    item = self._channel_fr_curves.pop(k)
+                    self.fr_legend.removeItem(item)
+                    self.fr_plot.removeItem(item)
+
         self.fr_legend.clear()
         self.z_legend.clear()
 
@@ -436,29 +464,41 @@ class PlotPanel(QWidget):
                 for idx, ch_id in enumerate(res.channel_spl_db.keys()):
                     color = QColor(CHANNEL_COLORS[idx % len(CHANNEL_COLORS)])
                     color.setAlpha(185)
-                    c = self.fr_plot.plot(pen=pg.mkPen(color, width=1.35))
+                    pen = pg.mkPen(color, width=1.35)
+                    c = self._channel_fr_curves.get(ch_id)
+                    if c is None:
+                        c = self.fr_plot.plot(pen=pen)
+                        self._channel_fr_curves[ch_id] = c
+                    else:
+                        c.setPen(pen)
+                        c.show()
                     c.setData(logf, res.channel_spl_db[ch_id])
                     self.fr_legend.addItem(c, labels.get(ch_id, ch_id))
-                    self._channel_fr_curves[ch_id] = c
 
             for idx, (m_name, (mf, mdb)) in enumerate(self._last_measurements.items()):
                 col = ["#22c55e", "#eab308", "#f43f5e", "#06b6d4"][idx % 4]
-                cm = self.fr_plot.plot(
-                    pen=pg.mkPen(col, width=1.6, style=Qt.PenStyle.DotLine)
-                )
+                pen = pg.mkPen(col, width=1.6, style=Qt.PenStyle.DotLine)
+                cm = self._measured_curves.get(m_name)
+                if cm is None:
+                    cm = self.fr_plot.plot(pen=pen)
+                    self._measured_curves[m_name] = cm
+                else:
+                    cm.setPen(pen)
                 cm.setData(np.log10(mf), mdb)
                 self.fr_legend.addItem(cm, f"実測: {m_name}")
-                self._measured_curves[m_name] = cm
 
             _sw_cols = ["#22d3ee", "#a3e635", "#f472b6", "#f59e0b", "#c084fc", "#2dd4bf"]
             for idx, (s_name, (sf, sdb)) in enumerate(self._sweep_overlays.items()):
                 col = _sw_cols[idx % len(_sw_cols)]
-                cs = self.fr_plot.plot(
-                    pen=pg.mkPen(col, width=1.6, style=Qt.PenStyle.DashLine)
-                )
+                pen = pg.mkPen(col, width=1.6, style=Qt.PenStyle.DashLine)
+                cs = self._sweep_curves.get(s_name)
+                if cs is None:
+                    cs = self.fr_plot.plot(pen=pen)
+                    self._sweep_curves[s_name] = cs
+                else:
+                    cs.setPen(pen)
                 cs.setData(np.log10(np.maximum(sf, 1.0)), sdb)
                 self.fr_legend.addItem(cs, s_name)
-                self._sweep_curves[s_name] = cs
 
             finite_fr = res.total_spl_db[np.isfinite(res.total_spl_db)]
             if finite_fr.size > 0 and float(finite_fr.max()) > -40:
@@ -491,10 +531,15 @@ class PlotPanel(QWidget):
             self.snap_a_fr_curve.clear()
             for idx, (ch_id, curve_db) in enumerate(res.channel_acoustic_db.items()):
                 color = CHANNEL_COLORS[idx % len(CHANNEL_COLORS)]
-                c = self.fr_plot.plot(pen=pg.mkPen(color, width=1.9))
+                pen = pg.mkPen(color, width=1.9)
+                c = self._channel_fr_curves.get(ch_id)
+                if c is None:
+                    c = self.fr_plot.plot(pen=pen)
+                    self._channel_fr_curves[ch_id] = c
+                else:
+                    c.setPen(pen)
                 c.setData(logf, curve_db)
                 self.fr_legend.addItem(c, labels.get(ch_id, ch_id))
-                self._channel_fr_curves[ch_id] = c
             self.fr_plot.setYRange(-35.0, 20.0, padding=0.04)
 
         else:

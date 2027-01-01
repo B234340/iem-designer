@@ -2,6 +2,7 @@
 
 import itertools
 import struct
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
@@ -410,9 +411,12 @@ def _tube_hits_aabb(
     if len(tube_pts) < 3:
         return False
     pts = tube_pts[1:-1]
+    pad = float(tube_r) + float(clearance)
+    if np.any(pts.max(axis=0) < box_lo - pad) or np.any(pts.min(axis=0) > box_hi + pad):
+        return False
     clamped = np.clip(pts, box_lo[None, :], box_hi[None, :])
-    dists = np.linalg.norm(pts - clamped, axis=1)
-    return bool(np.any(dists < (float(tube_r) + float(clearance))))
+    diff = pts - clamped
+    return bool(np.any(np.sum(diff * diff, axis=1) < (pad * pad)))
 
 
 def _tubes_intersect(
@@ -427,9 +431,11 @@ def _tubes_intersect(
         return False
     a = pts_a[1:-1]
     b = pts_b[1:-1]
+    thresh = float(r_a) + float(r_b) + float(clearance)
+    if np.any(a.max(axis=0) + thresh < b.min(axis=0)) or np.any(b.max(axis=0) + thresh < a.min(axis=0)):
+        return False
     diffs = a[:, None, :] - b[None, :, :]
     d2 = np.sum(diffs * diffs, axis=2)
-    thresh = float(r_a) + float(r_b) + float(clearance)
     return bool(np.any(d2 < thresh * thresh))
 
 
@@ -448,9 +454,12 @@ def _driver_aabb(ch: DriverChannel) -> tuple[np.ndarray, np.ndarray]:
     center = np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm], dtype=float)
     pl = float(ch.driver.pkg_length_mm)
     pw = float(ch.driver.pkg_width_mm)
+    ph = float(ch.driver.pkg_height_mm)
+    if 45.0 <= (abs(float(ch.placement.rot_x_deg)) % 180.0) <= 135.0:
+        pw, ph = ph, pw
     if 45.0 <= (abs(float(ch.placement.yaw_deg)) % 180.0) <= 135.0:
         pl, pw = pw, pl
-    half = np.array([pl * 0.5, pw * 0.5, float(ch.driver.pkg_height_mm) * 0.5], dtype=float)
+    half = np.array([pl * 0.5, pw * 0.5, ph * 0.5], dtype=float)
     return center - half, center + half
 
 
@@ -687,6 +696,7 @@ def _driver_solid_obbs(
     aim_pt: np.ndarray,
     rot_z_deg_override: Optional[float] = None,
     pad_mm: float = 0.0,
+    rot_x_deg_override: Optional[float] = None,
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float]]:
     """Return exact solid sub-OBBs `(world_center, rot_3x3, half_extents, radius)` matching 3D meshes.
 
@@ -694,13 +704,15 @@ def _driver_solid_obbs(
     neodymium magnet yoke (`z_mag = -0.22 * h_total - 0.32 * h_total = -0.54 * h_total`).
     """
     c = np.asarray(center, dtype=float)
+    rx = float(ch.placement.rot_x_deg if rot_x_deg_override is None else rot_x_deg_override)
     rz = float(ch.placement.yaw_deg if rot_z_deg_override is None else rot_z_deg_override)
     dtype_val = ch.driver.driver_type.value
-    align = "z" if dtype_val in ("DD", "PLANAR") else "x"
+    is_circ_bcd = dtype_val == "BCD" and abs(float(ch.driver.pkg_length_mm) - float(ch.driver.pkg_width_mm)) < 0.5
+    align = "z" if (dtype_val in ("DD", "PLANAR") or is_circ_bcd) else "x"
     rot = build_compact_driver_rotation(
         np.asarray(aim_pt, dtype=float) - c,
         align_axis=align,
-        rot_x_deg=float(ch.placement.rot_x_deg),
+        rot_x_deg=rx,
         rot_y_deg=float(ch.placement.rot_y_deg),
         rot_z_deg=rz,
     )
@@ -757,18 +769,21 @@ def _unit_solid_obbs(
     port_pos: np.ndarray,
     yaw_deg: float,
     pad_mm: float = 0.0,
+    rot_x_deg: Optional[float] = None,
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float]]:
     """Collect exact world-space solid sub-OBBs for a single driver or bonded adjacent cluster."""
     members: list[DriverChannel] = unit["members"]
     if len(members) == 1:
-        return _driver_solid_obbs(members[0], center, port_pos, rot_z_deg_override=yaw_deg, pad_mm=pad_mm)
+        return _driver_solid_obbs(
+            members[0], center, port_pos, rot_z_deg_override=yaw_deg, pad_mm=pad_mm, rot_x_deg_override=rot_x_deg
+        )
     positions = _unpack_cluster_positions(
         members, center, port_pos, yaw_deg=float(yaw_deg), mode=unit["mode"], gap_mm=float(unit["gap"])
     )
     out: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
     for m, pos in zip(members, positions):
         aim_pt = port_pos + (pos - center)
-        out.extend(_driver_solid_obbs(m, pos, aim_pt, rot_z_deg_override=yaw_deg, pad_mm=pad_mm))
+        out.extend(_driver_solid_obbs(m, pos, aim_pt, rot_z_deg_override=yaw_deg, pad_mm=pad_mm, rot_x_deg_override=rot_x_deg))
     return out
 
 
@@ -1007,7 +1022,8 @@ def _rotated_driver_corners(
     """Compute the 8 world-space corners of a driver's compact oriented box matching 3D rendering."""
     target = nozzle - origin
     dtype_val = ch.driver.driver_type.value
-    align = "z" if dtype_val in ("DD", "PLANAR") else "x"
+    is_circ_bcd = dtype_val == "BCD" and abs(float(ch.driver.pkg_length_mm) - float(ch.driver.pkg_width_mm)) < 0.5
+    align = "z" if (dtype_val in ("DD", "PLANAR") or is_circ_bcd) else "x"
     rot = build_compact_driver_rotation(
         target,
         align_axis=align,
@@ -1033,6 +1049,15 @@ def _rotated_driver_corners(
                 ang = (2.0 * np.pi * ai) / 8.0
                 pts_local.append([rr * np.cos(ang), rr * np.sin(ang), rz])
         pts_local.append([0.0, 0.0, z_front + 0.42 + pad_mm])
+        local = np.asarray(pts_local, dtype=float)
+    elif is_circ_bcd:
+        r_outer = max(float(ch.driver.pkg_length_mm) * 0.5, 2.0)
+        hz = float(ch.driver.pkg_height_mm) * 0.5 + pad_mm
+        pts_local = []
+        for rz in (-hz, hz):
+            for ai in range(8):
+                ang = (2.0 * np.pi * ai) / 8.0
+                pts_local.append([(r_outer + pad_mm) * np.cos(ang), (r_outer + pad_mm) * np.sin(ang), rz])
         local = np.asarray(pts_local, dtype=float)
     else:
         hx = ch.driver.pkg_length_mm * 0.5 + pad_mm
@@ -1254,14 +1279,14 @@ def auto_pack_drivers_checked(
         vals = [float(target_bore_lengths_mm[m.id]) for m in members if m.id in target_bore_lengths_mm]
         return float(np.mean(vals)) if vals else None
 
-    def _apply_unit_placement(unit: dict, nc: np.ndarray, yaw_deg: float) -> None:
+    def _apply_unit_placement(unit: dict, nc: np.ndarray, yaw_deg: float, rot_x_deg: float = 0.0) -> None:
         members: list[DriverChannel] = unit["members"]
         if len(members) == 1:
             m = members[0]
             m.placement.x_mm = round(float(nc[0]), 2)
             m.placement.y_mm = round(float(nc[1]), 2)
             m.placement.z_mm = round(float(nc[2]), 2)
-            m.placement.rot_x_deg = 0.0
+            m.placement.rot_x_deg = float(rot_x_deg)
             m.placement.rot_y_deg = 0.0
             m.placement.yaw_deg = float(yaw_deg)
             return
@@ -1272,7 +1297,7 @@ def auto_pack_drivers_checked(
             m.placement.x_mm = round(float(pos[0]), 2)
             m.placement.y_mm = round(float(pos[1]), 2)
             m.placement.z_mm = round(float(pos[2]), 2)
-            m.placement.rot_x_deg = 0.0
+            m.placement.rot_x_deg = float(rot_x_deg)
             m.placement.rot_y_deg = 0.0
             m.placement.yaw_deg = float(yaw_deg)
 
@@ -1287,13 +1312,24 @@ def auto_pack_drivers_checked(
             pkg_l, pkg_w, pkg_h = unit["pkg_l"], unit["pkg_w"], unit["pkg_h"]
             vol = pkg_l * pkg_w * pkg_h
             role_txt = " ".join(f"{m.driver.role} {m.label}".lower() for m in members)
-            is_woofer = vol >= 220.0 or any(k in role_txt for k in ("woofer", "low", "sub")) or any(
-                m.driver.driver_type.value == "DD" for m in members
+            is_bcd_only = all(m.driver.driver_type.value == "BCD" for m in members)
+            is_woofer = (not is_bcd_only) and (
+                vol >= 220.0 or any(k in role_txt for k in ("woofer", "low", "sub")) or any(
+                    m.driver.driver_type.value == "DD" for m in members
+                )
             )
-            is_tweeter = (not is_woofer) and (
+            is_tweeter = (not is_woofer) and (not is_bcd_only) and (
                 vol < 95.0 or any(k in role_txt for k in ("high", "tweet", "super", "est"))
             )
-            if is_woofer:
+            if is_bcd_only:
+                w_nz = 0.12
+                tz = s_min[2] + (s_max[2] - s_min[2]) * 0.62
+                target = np.array([
+                    center[0] * (1.0 - w_nz) + nozzle[0] * w_nz,
+                    center[1] * (1.0 - w_nz) + nozzle[1] * w_nz,
+                    tz,
+                ])
+            elif is_woofer:
                 target = np.array([center[0], center[1] + 1.5, s_min[2] + (s_max[2] - s_min[2]) * 0.16])
             elif is_tweeter:
                 w_nz = 0.58
@@ -1324,7 +1360,12 @@ def auto_pack_drivers_checked(
                 align_z = 0
             else:
                 dtype_val = ch.driver.driver_type.value
-                align_z = 2 if (dtype_val == "DD" and len(members) == 1) else (1 if dtype_val == "PLANAR" else 0)
+                is_circ_bcd = dtype_val == "BCD" and abs(float(pkg_l) - float(pkg_w)) < 0.5
+                align_z = (
+                    2
+                    if (dtype_val == "DD" and len(members) == 1)
+                    else (1 if (dtype_val == "PLANAR" or (is_circ_bcd and len(members) == 1)) else 0)
+                )
             if align_z == 2:
                 spout_off = max(float(pkg_h), 3.0) * 0.22 + 1.45
             elif align_z == 1:
@@ -1370,33 +1411,91 @@ def auto_pack_drivers_checked(
         deepest_idx = -1
         deepest_label = units[0]["label"]
         has_bore_targets = bool(target_bore_lengths_mm)
-        best_sol: Optional[list[tuple[np.ndarray, float]]] = None
+        best_sol: Optional[list[tuple[np.ndarray, float, float]]] = None
         best_err = float("inf")
         sol_count = 0
         max_solutions = 24
+        fine_pts_arr: Optional[np.ndarray] = None
 
-        def _run_bt_cascade(cl_mm: float, allow_yaw90: bool) -> Optional[list[tuple[np.ndarray, float]]]:
+        def _get_fine_grid_for(sp_item: dict) -> np.ndarray:
+            nonlocal fine_pts_arr
+            if fine_pts_arr is None:
+                if cavity_map is not None:
+                    c_xs_f, c_ys_f, c_zf_f, c_zc_f = cavity_map
+                    v_f = np.isfinite(c_zf_f) & np.isfinite(c_zc_f) & (c_zc_f > c_zf_f + 0.5)
+                    if np.any(v_f):
+                        vx_f, vy_f = np.nonzero(v_f)
+                        fxs = np.linspace(float(c_xs_f[vx_f.min()]), float(c_xs_f[vx_f.max()]), 21)
+                        fys = np.linspace(float(c_ys_f[vy_f.min()]), float(c_ys_f[vy_f.max()]), 21)
+                        z_lo_f = float(np.percentile(c_zf_f[v_f], 2)) + 0.4
+                        z_hi_f = float(np.percentile(c_zc_f[v_f], 98)) - 0.4
+                        fzs = np.linspace(z_lo_f, max(z_hi_f, z_lo_f + 1.0), 23)
+                    else:
+                        fxs = np.linspace(s_min[0] + 0.8, s_max[0] - 0.8, 21)
+                        fys = np.linspace(s_min[1] + 0.8, s_max[1] - 0.8, 21)
+                        fzs = np.linspace(s_min[2] + 0.8, s_max[2] - 1.2, 23)
+                else:
+                    fxs = np.linspace(s_min[0] + 0.8, s_max[0] - 0.8, 21)
+                    fys = np.linspace(s_min[1] + 0.8, s_max[1] - 0.8, 21)
+                    fzs = np.linspace(s_min[2] + 0.8, s_max[2] - 1.2, 23)
+                fgx, fgy, fgz = np.meshgrid(fxs, fys, fzs, indexing="ij")
+                fine_pts_arr = np.column_stack([fgx.ravel(), fgy.ravel(), fgz.ravel()]).astype(np.float64)
+            cached_fg = sp_item.get("fine_grid")
+            if cached_fg is None:
+                t_pt = sp_item["target"]
+                d_len = sp_item["desired_len"]
+                d_t_sq = np.sum((fine_pts_arr - t_pt[None, :]) ** 2, axis=1)
+                if d_len is None:
+                    ord_f = np.argsort(d_t_sq)
+                else:
+                    d_nz = np.linalg.norm(fine_pts_arr - nozzle[None, :], axis=1)
+                    ord_f = np.argsort(((d_nz - d_len) ** 2) + 0.15 * d_t_sq)
+                cached_fg = np.ascontiguousarray(fine_pts_arr[ord_f], dtype=np.float64)
+                sp_item["fine_grid"] = cached_fg
+            return cached_fg
+
+        def _run_bt_cascade(
+            cl_mm: float,
+            allow_yaw90: bool,
+            allow_roll90: bool = False,
+            diverse_search: bool = False,
+            cav_map_override=None,
+        ) -> Optional[list[tuple[np.ndarray, float, float]]]:
             nonlocal deepest_idx, deepest_label, best_sol, best_err, sol_count
             best_sol = None
             best_err = float("inf")
             sol_count = 0
             q_max_sols = max_solutions if has_bore_targets else 8
+            c_xs, c_ys, c_zf, c_zc = cav_map_override if cav_map_override is not None else (cm_xs, cm_ys, cm_zf, cm_zc)
+            deadline = time.perf_counter() + 1.5
+
+            def _make_next_box(nc_pt: np.ndarray, half_c_v: np.ndarray, align_z_v: int, dd_extra: float) -> tuple[np.ndarray, np.ndarray]:
+                if diverse_search and align_z_v in (1, 2):
+                    # Use 0.78x XY core box so round rims don't falsely block corner pockets in C++ AABB;
+                    # Python's 15-axis SAT OBB check still enforces exact full-radius collision freedom.
+                    core_h = np.array([half_c_v[0] * 0.78, half_c_v[1] * 0.78, half_c_v[2]], dtype=float)
+                    return (nc_pt - core_h, nc_pt + core_h)
+                b_lo = nc_pt - half_c_v
+                if dd_extra > 0.0:
+                    b_lo = b_lo.copy()
+                    b_lo[2] -= dd_extra
+                return (b_lo, nc_pt + half_c_v)
 
             def _backtrack(
                 idx: int,
                 boxes: list[tuple[np.ndarray, np.ndarray]],
                 tubes: list[tuple[np.ndarray, float, Optional[str]]],
-                acc: list[tuple[np.ndarray, float]],
+                acc: list[tuple[np.ndarray, float, float]],
                 err_so_far: float = 0.0,
                 assigned_ports: Optional[dict[str, int]] = None,
                 placed_obbs: Optional[list[list[tuple[np.ndarray, np.ndarray, np.ndarray, float]]]] = None,
-            ) -> Optional[list[tuple[np.ndarray, float]]]:
+            ) -> Optional[list[tuple[np.ndarray, float, float]]]:
                 nonlocal deepest_idx, deepest_label, best_sol, best_err, sol_count
                 if assigned_ports is None:
                     assigned_ports = {}
                 if placed_obbs is None:
                     placed_obbs = []
-                if sol_count >= q_max_sols or err_so_far >= best_err:
+                if time.perf_counter() > deadline or sol_count >= q_max_sols or err_so_far >= best_err:
                     return None
                 if idx == len(prep):
                     sol_count += 1
@@ -1406,6 +1505,7 @@ def auto_pack_drivers_checked(
                     return best_sol
 
                 sp = prep[idx]
+                use_grid = _get_fine_grid_for(sp) if diverse_search else sp["grid"]
                 desired_len_cur = sp["desired_len"]
                 tr_c = sp["tube_r"]
                 port_key = sp["port_key"]
@@ -1415,12 +1515,25 @@ def auto_pack_drivers_checked(
                 if has_bore_targets:
                     k = 28 if idx == 0 else (24 if idx == 1 else 20)
                     min_sep = 1.2
+                elif diverse_search:
+                    k = 36 if idx == 0 else (28 if idx == 1 else 20)
+                    min_sep = 2.2 if idx == 0 else (1.6 if idx == 1 else 1.2)
                 else:
                     k = 24 if idx == 0 else (16 if idx == 1 else (10 if idx == 2 and len(prep) >= 4 else 6))
                     min_sep = 1.2
-                orient_trials = [(0.0, float(sp["pkg_l"]), float(sp["pkg_w"]))]
-                if allow_yaw90 and sp["align_z"] == 0 and abs(float(sp["pkg_l"]) - float(sp["pkg_w"])) > 0.5:
-                    orient_trials.append((90.0, float(sp["pkg_w"]), float(sp["pkg_l"])))
+
+                pl0, pw0, ph0 = float(sp["pkg_l"]), float(sp["pkg_w"]), float(sp["pkg_h"])
+                can_roll = allow_roll90 and sp["align_z"] == 0 and len(sp["unit"]["members"]) == 1 and ph0 > pw0 + 0.4
+                orient_trials: list[tuple[float, float, float, float, float]] = [(0.0, 0.0, pl0, pw0, ph0)]
+                if can_roll:
+                    orient_trials.append((0.0, 90.0, pl0, ph0, pw0))
+                if allow_yaw90 and sp["align_z"] == 0 and abs(pl0 - pw0) > 0.5:
+                    orient_trials.append((90.0, 0.0, pw0, pl0, ph0))
+                if allow_yaw90 and can_roll:
+                    orient_trials.append((90.0, 90.0, ph0, pl0, pw0))
+                if allow_yaw90 and diverse_search and sp["align_z"] == 0:
+                    orient_trials.append((45.0, 0.0, pl0, pw0, ph0))
+                    orient_trials.append((-45.0, 0.0, pl0, pw0, ph0))
 
                 # Dynamic nozzle-plane port selection: reuse assigned Way port, or pick top sector-aligned free ports
                 if port_key is None or not packed_ports_list:
@@ -1460,12 +1573,12 @@ def auto_pack_drivers_checked(
 
                 any_cand = False
                 if has_bore_targets:
-                    merged: list[tuple[float, float, np.ndarray, np.ndarray, float, np.ndarray, Optional[int], float, list]] = []
-                    for yaw_deg, pl, pw in orient_trials:
+                    merged: list[tuple[float, float, np.ndarray, np.ndarray, float, float, np.ndarray, Optional[int], float, list]] = []
+                    for yaw_deg, rot_x_deg, pl, pw, ph in orient_trials:
                         half_c = np.array([
                             pl * 0.5 + cl_mm * 0.5,
                             pw * 0.5 + cl_mm * 0.5,
-                            float(sp["pkg_h"]) * 0.5 + cl_mm * 0.5,
+                            ph * 0.5 + cl_mm * 0.5,
                         ])
                         for p_idx, port_pos, r_port in port_trials:
                             eff_tr = (
@@ -1474,13 +1587,13 @@ def auto_pack_drivers_checked(
                                 else tr_c
                             )
                             cands = native_auto_pack_top_k_driver(
-                                sp["grid"],
-                                cm_xs, cm_ys, cm_zf, cm_zc,
+                                use_grid,
+                                c_xs, c_ys, c_zf, c_zc,
                                 port_pos, nozzle_dir, sp["target"],
                                 align_z=sp["align_z"],
                                 pkg_l=pl,
                                 pkg_w=pw,
-                                pkg_h=float(sp["pkg_h"]),
+                                pkg_h=ph,
                                 clearance_mm=float(cl_mm),
                                 spout_offset=sp["spout_off"],
                                 tube_r=eff_tr,
@@ -1494,18 +1607,18 @@ def auto_pack_drivers_checked(
                                 continue
                             for nc, n_tube in cands:
                                 lo_c, hi_c = nc - half_c, nc + half_c
-                                cand_obbs = _unit_solid_obbs(sp["unit"], nc, port_pos, yaw_deg, pad_mm=obb_pad)
+                                cand_obbs = _unit_solid_obbs(sp["unit"], nc, port_pos, yaw_deg, pad_mm=obb_pad, rot_x_deg=rot_x_deg)
                                 if any(_solid_obbs_overlap(cand_obbs, p_obbs) for p_obbs in placed_obbs):
                                     continue
                                 use_tube = n_tube
-                                if yaw_deg == 90.0 and eff_tr > 0.0:
-                                    rot90 = build_compact_driver_rotation(port_pos - nc, align_axis="x", rot_z_deg=90.0)
-                                    sp_dir90 = rot90[:, 0]
-                                    sp_pt90 = nc + sp_dir90 * sp["spout_off"]
+                                if (yaw_deg != 0.0 or rot_x_deg != 0.0) and eff_tr > 0.0:
+                                    rot_o = build_compact_driver_rotation(port_pos - nc, align_axis="x", rot_x_deg=rot_x_deg, rot_z_deg=yaw_deg)
+                                    sp_dir_o = rot_o[:, 0]
+                                    sp_pt_o = nc + sp_dir_o * sp["spout_off"]
                                     use_tube = route_flexible_bore_curve(
-                                        sp_pt90 - 0.35 * sp_dir90,
+                                        sp_pt_o - 0.35 * sp_dir_o,
                                         port_pos - 0.28 * nozzle_dir,
-                                        start_dir=sp_dir90,
+                                        start_dir=sp_dir_o,
                                         end_dir=nozzle_dir,
                                         tube_r=eff_tr,
                                         obstacle_boxes=boxes,
@@ -1514,8 +1627,11 @@ def auto_pack_drivers_checked(
                                     )
                                 if eff_tr > 0.0 and any(_tube_hits_aabb(use_tube, eff_tr, b0, b1, clearance=0.14) for b0, b1 in boxes):
                                     continue
+                                graze_pen = 0.0
                                 if any(_tube_hits_aabb(t_pts, t_r, lo_c, hi_c, clearance=0.14) for t_pts, t_r in other_tubes):
-                                    continue
+                                    if not diverse_search:
+                                        continue
+                                    graze_pen = 8.0
                                 any_cand = True
                                 tube_hit_pen = 100.0 if (
                                     eff_tr > 0.0 and any(_tubes_intersect(use_tube, eff_tr, t_pts, t_r, clearance=0.10) for t_pts, t_r in other_tubes)
@@ -1528,11 +1644,11 @@ def auto_pack_drivers_checked(
                                 if desired_len_cur is not None and eff_tr > 0.0:
                                     blen = bezier_curve_length_mm(use_tube)
                                     step_err = (blen - desired_len_cur) ** 2
-                                    sort_key = tube_hit_pen + step_err + sector_pen + 0.005 * float(np.sum((nc - sp["target"]) ** 2))
+                                    sort_key = graze_pen + tube_hit_pen + step_err + sector_pen + 0.005 * float(np.sum((nc - sp["target"]) ** 2))
                                 else:
                                     step_err = 0.0
-                                    sort_key = tube_hit_pen + sector_pen + float(np.sum((nc - sp["target"]) ** 2))
-                                merged.append((sort_key, step_err, nc, use_tube, yaw_deg, half_c, p_idx, eff_tr, cand_obbs))
+                                    sort_key = graze_pen + tube_hit_pen + sector_pen + float(np.sum((nc - sp["target"]) ** 2))
+                                merged.append((sort_key, step_err, nc, use_tube, yaw_deg, rot_x_deg, half_c, p_idx, eff_tr, cand_obbs))
                         if merged:
                             break
                     if merged:
@@ -1545,27 +1661,25 @@ def auto_pack_drivers_checked(
                             branch_lim = 5
                         else:
                             branch_lim = 3
-                        for _, step_err, nc, use_tube, yaw_deg, half_c, p_idx, eff_tr, cand_obbs in merged[:branch_lim]:
+                        for _, step_err, nc, use_tube, yaw_deg, rot_x_deg, half_c, p_idx, eff_tr, cand_obbs in merged[:branch_lim]:
                             nxt_err = err_so_far + step_err
                             if nxt_err >= best_err:
                                 continue
-                            box_lo = nc - half_c
-                            if dd_mag_extra > 0.0:
-                                box_lo = box_lo.copy()
-                                box_lo[2] -= dd_mag_extra
-                            nxt_boxes = boxes + [(box_lo, nc + half_c)]
+                            nxt_boxes = boxes + [_make_next_box(nc, half_c, sp["align_z"], dd_mag_extra)]
                             nxt_tubes = tubes + ([(use_tube, eff_tr, port_key)] if eff_tr > 0.0 else [])
                             nxt_ports = _update_assigned_ports(p_idx, nc)
                             nxt_obbs = placed_obbs + [cand_obbs]
-                            _backtrack(idx + 1, nxt_boxes, nxt_tubes, acc + [(nc, yaw_deg)], nxt_err, nxt_ports, nxt_obbs)
-                            if sol_count >= max_solutions:
+                            _backtrack(idx + 1, nxt_boxes, nxt_tubes, acc + [(nc, yaw_deg, rot_x_deg)], nxt_err, nxt_ports, nxt_obbs)
+                            if sol_count >= max_solutions or time.perf_counter() > deadline:
                                 break
                 else:
-                    for yaw_deg, pl, pw in orient_trials:
+                    for yaw_deg, rot_x_deg, pl, pw, ph in orient_trials:
+                        if time.perf_counter() > deadline:
+                            break
                         half_c = np.array([
                             pl * 0.5 + cl_mm * 0.5,
                             pw * 0.5 + cl_mm * 0.5,
-                            float(sp["pkg_h"]) * 0.5 + cl_mm * 0.5,
+                            ph * 0.5 + cl_mm * 0.5,
                         ])
                         filtered: list[tuple[float, np.ndarray, np.ndarray, Optional[int], float, list]] = []
                         for p_idx, port_pos, r_port in port_trials:
@@ -1575,13 +1689,13 @@ def auto_pack_drivers_checked(
                                 else tr_c
                             )
                             cands = native_auto_pack_top_k_driver(
-                                sp["grid"],
-                                cm_xs, cm_ys, cm_zf, cm_zc,
+                                use_grid,
+                                c_xs, c_ys, c_zf, c_zc,
                                 port_pos, nozzle_dir, sp["target"],
                                 align_z=sp["align_z"],
                                 pkg_l=pl,
                                 pkg_w=pw,
-                                pkg_h=float(sp["pkg_h"]),
+                                pkg_h=ph,
                                 clearance_mm=float(cl_mm),
                                 spout_offset=sp["spout_off"],
                                 tube_r=eff_tr,
@@ -1595,18 +1709,18 @@ def auto_pack_drivers_checked(
                                 continue
                             for nc, n_tube in cands:
                                 lo_c, hi_c = nc - half_c, nc + half_c
-                                cand_obbs = _unit_solid_obbs(sp["unit"], nc, port_pos, yaw_deg, pad_mm=obb_pad)
+                                cand_obbs = _unit_solid_obbs(sp["unit"], nc, port_pos, yaw_deg, pad_mm=obb_pad, rot_x_deg=rot_x_deg)
                                 if any(_solid_obbs_overlap(cand_obbs, p_obbs) for p_obbs in placed_obbs):
                                     continue
                                 use_tube = n_tube
-                                if yaw_deg == 90.0 and eff_tr > 0.0:
-                                    rot90 = build_compact_driver_rotation(port_pos - nc, align_axis="x", rot_z_deg=90.0)
-                                    sp_dir90 = rot90[:, 0]
-                                    sp_pt90 = nc + sp_dir90 * sp["spout_off"]
+                                if (yaw_deg != 0.0 or rot_x_deg != 0.0) and eff_tr > 0.0:
+                                    rot_o = build_compact_driver_rotation(port_pos - nc, align_axis="x", rot_x_deg=rot_x_deg, rot_z_deg=yaw_deg)
+                                    sp_dir_o = rot_o[:, 0]
+                                    sp_pt_o = nc + sp_dir_o * sp["spout_off"]
                                     use_tube = route_flexible_bore_curve(
-                                        sp_pt90 - 0.35 * sp_dir90,
+                                        sp_pt_o - 0.35 * sp_dir_o,
                                         port_pos - 0.28 * nozzle_dir,
-                                        start_dir=sp_dir90,
+                                        start_dir=sp_dir_o,
                                         end_dir=nozzle_dir,
                                         tube_r=eff_tr,
                                         obstacle_boxes=boxes,
@@ -1615,8 +1729,11 @@ def auto_pack_drivers_checked(
                                     )
                                 if eff_tr > 0.0 and any(_tube_hits_aabb(use_tube, eff_tr, b0, b1, clearance=0.14) for b0, b1 in boxes):
                                     continue
+                                graze_pen = 0.0
                                 if any(_tube_hits_aabb(t_pts, t_r, lo_c, hi_c, clearance=0.14) for t_pts, t_r in other_tubes):
-                                    continue
+                                    if not diverse_search:
+                                        continue
+                                    graze_pen = 8.0
                                 any_cand = True
                                 tube_hit = 1 if (
                                     eff_tr > 0.0 and any(_tubes_intersect(use_tube, eff_tr, t_pts, t_r, clearance=0.10) for t_pts, t_r in other_tubes)
@@ -1627,24 +1744,25 @@ def auto_pack_drivers_checked(
                                     if p_idx is not None
                                     else 0.0
                                 )
-                                step_cost = float(sp["role_w"]) * blen + (25.0 if tube_hit else 0.0) + sector_pen + 0.02 * float(np.sum((nc - sp["target"]) ** 2))
+                                step_cost = float(sp["role_w"]) * blen + graze_pen + (25.0 if tube_hit else 0.0) + sector_pen + 0.02 * float(np.sum((nc - sp["target"]) ** 2))
                                 filtered.append((step_cost, nc, use_tube, p_idx, eff_tr, cand_obbs))
                         filtered.sort(key=lambda t: t[0])
-                        b_lim = 1 if idx == len(prep) - 1 else (6 if idx == 0 else 4)
+                        if idx == len(prep) - 1:
+                            b_lim = 1
+                        elif diverse_search:
+                            b_lim = 14 if idx == 0 else (8 if idx == 1 else 5)
+                        else:
+                            b_lim = 6 if idx == 0 else 4
                         for step_cost, nc, use_tube, p_idx, eff_tr, cand_obbs in filtered[:b_lim]:
                             nxt_err = err_so_far + step_cost
                             if nxt_err >= best_err:
                                 continue
-                            box_lo = nc - half_c
-                            if dd_mag_extra > 0.0:
-                                box_lo = box_lo.copy()
-                                box_lo[2] -= dd_mag_extra
-                            nxt_boxes = boxes + [(box_lo, nc + half_c)]
+                            nxt_boxes = boxes + [_make_next_box(nc, half_c, sp["align_z"], dd_mag_extra)]
                             nxt_tubes = tubes + ([(use_tube, eff_tr, port_key)] if eff_tr > 0.0 else [])
                             nxt_ports = _update_assigned_ports(p_idx, nc)
                             nxt_obbs = placed_obbs + [cand_obbs]
-                            _backtrack(idx + 1, nxt_boxes, nxt_tubes, acc + [(nc, yaw_deg)], nxt_err, nxt_ports, nxt_obbs)
-                            if sol_count >= q_max_sols:
+                            _backtrack(idx + 1, nxt_boxes, nxt_tubes, acc + [(nc, yaw_deg, rot_x_deg)], nxt_err, nxt_ports, nxt_obbs)
+                            if sol_count >= q_max_sols or time.perf_counter() > deadline:
                                 break
                 if not any_cand and idx >= deepest_idx:
                     deepest_idx = idx
@@ -1654,29 +1772,115 @@ def auto_pack_drivers_checked(
             _backtrack(0, [], [], [])
             return best_sol
 
-        stages: list[tuple[float, bool]] = [(float(clearance_mm), False)]
-        if clearance_mm > 0.30:
-            stages.append((0.30, False))
-        if clearance_mm > 0.15:
-            stages.append((0.15, False))
-        stages.append((min(float(clearance_mm), 0.30), True))
-        if min(float(clearance_mm), 0.30) > 0.08:
-            stages.append((0.08, True))
+        def _polish_packed_layout(proj_p: IEMProject, cav_map_p) -> None:
+            """Lightweight 2-pass coordinate-descent polish maximizing wall clearance / bore match."""
+            if cav_map_p is None:
+                return
+            c_xs_p, c_ys_p, c_zf_p, c_zc_p = cav_map_p
+            p_deadline = time.perf_counter() + 0.15
+            dx_g = float(c_xs_p[1] - c_xs_p[0]) if len(c_xs_p) > 1 else 1.0
+            dy_g = float(c_ys_p[1] - c_ys_p[0]) if len(c_ys_p) > 1 else 1.0
+            dirs_6 = (
+                (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0), (0.0, -1.0, 0.0),
+                (0.0, 0.0, 1.0), (0.0, 0.0, -1.0),
+            )
 
-        bt_sol: Optional[list[tuple[np.ndarray, float]]] = None
-        for cl_stage, allow_y90 in stages:
-            bt_sol = _run_bt_cascade(cl_stage, allow_y90)
+            def _score_layout(audit_r) -> float:
+                min_wall = 10.0
+                for ch_i in proj_p.channels:
+                    if not ch_i.enabled:
+                        continue
+                    o_i = np.array([ch_i.placement.x_mm, ch_i.placement.y_mm, ch_i.placement.z_mm], dtype=float)
+                    pts_i = _rotated_driver_corners(ch_i, o_i, nozzle, pad_mm=0.0)
+                    for pt in pts_i:
+                        ix = int(np.clip(round((float(pt[0]) - float(c_xs_p[0])) / dx_g), 0, len(c_xs_p) - 1))
+                        iy = int(np.clip(round((float(pt[1]) - float(c_ys_p[0])) / dy_g), 0, len(c_ys_p) - 1))
+                        zfv, zcv = c_zf_p[ix, iy], c_zc_p[ix, iy]
+                        if not (np.isfinite(zfv) and np.isfinite(zcv)):
+                            return -1e9
+                        min_wall = min(min_wall, float(pt[2]) - float(zfv), float(zcv) - float(pt[2]))
+                if target_bore_lengths_mm:
+                    err_sq = sum(
+                        (float(audit_r.channel_bore_lengths_mm[cid]) - float(tgt)) ** 2
+                        for cid, tgt in target_bore_lengths_mm.items()
+                        if cid in audit_r.channel_bore_lengths_mm
+                    )
+                    return -err_sq + 0.05 * min_wall
+                bore_sum = sum(float(v) for v in audit_r.channel_bore_lengths_mm.values())
+                return 1.5 * min_wall - 0.15 * bore_sum
+
+            cur_audit = audit_driver_layout(proj_p, shell_summary)
+            if cur_audit.collisions or cur_audit.out_of_bounds:
+                return
+            cur_score = _score_layout(cur_audit)
+            single_chs = [
+                sp["unit"]["members"][0]
+                for sp in prep
+                if len(sp["unit"]["members"]) == 1
+            ]
+            for step_mm in (0.4, 0.2):
+                for ch_m in single_chs:
+                    if time.perf_counter() > p_deadline:
+                        return
+                    ox, oy, oz = ch_m.placement.x_mm, ch_m.placement.y_mm, ch_m.placement.z_mm
+                    best_pos = (ox, oy, oz)
+                    for dx, dy, dz in dirs_6:
+                        if time.perf_counter() > p_deadline:
+                            return
+                        nx, ny, nz = round(ox + dx * step_mm, 2), round(oy + dy * step_mm, 2), round(oz + dz * step_mm, 2)
+                        c_try = np.array([nx, ny, nz], dtype=float)
+                        chk_pts = _rotated_driver_corners(ch_m, c_try, nozzle, pad_mm=0.05)
+                        if not _box_fits_inside_cavity(chk_pts, c_xs_p, c_ys_p, c_zf_p, c_zc_p):
+                            continue
+                        ch_m.placement.x_mm, ch_m.placement.y_mm, ch_m.placement.z_mm = nx, ny, nz
+                        try_audit = audit_driver_layout(proj_p, shell_summary)
+                        if not try_audit.collisions and not try_audit.out_of_bounds:
+                            try_score = _score_layout(try_audit)
+                            if try_score > cur_score + 1e-4:
+                                cur_score = try_score
+                                best_pos = (nx, ny, nz)
+                    ch_m.placement.x_mm, ch_m.placement.y_mm, ch_m.placement.z_mm = best_pos
+
+        stages: list[tuple[float, bool, bool, bool, bool]] = [(float(clearance_mm), False, False, False, False)]
+        if clearance_mm > 0.30:
+            stages.append((0.30, False, False, False, False))
+        if clearance_mm > 0.15:
+            stages.append((0.15, False, False, False, False))
+        stages.append((min(float(clearance_mm), 0.30), True, True, True, False))
+        if min(float(clearance_mm), 0.30) > 0.08:
+            stages.append((0.08, True, True, True, False))
+        stages.append((0.08, True, True, True, True))
+
+        bt_sol: Optional[list[tuple[np.ndarray, float, float]]] = None
+        winning_cav_map = cavity_map
+        for cl_stage, allow_y90, allow_r90, div_s, tight_cav in stages:
+            cav_ov = None
+            if tight_cav and shell_summary is not None:
+                c_dict = shell_summary.setdefault("_cavity_height_map_cache", {})
+                cav_ov = c_dict.get((24, 0.20))
+                if cav_ov is None:
+                    cav_ov = _build_cavity_height_map(
+                        shell_summary["mesh_vertices"],
+                        shell_summary["mesh_faces"],
+                        grid_n=24,
+                        wall_margin_mm=0.20,
+                    )
+                    c_dict[(24, 0.20)] = cav_ov
+            bt_sol = _run_bt_cascade(cl_stage, allow_y90, allow_roll90=allow_r90, diverse_search=div_s, cav_map_override=cav_ov)
             if bt_sol is not None:
+                winning_cav_map = cav_ov if cav_ov is not None else cavity_map
                 break
         if bt_sol is None:
             msg = f"自動配置を中止しました: '{deepest_label}' をシェル内部へはみ出し・干渉なしで収められません。"
             return False, project.model_copy(deep=True), msg
-        for sp, (nc, yaw_deg) in zip(prep, bt_sol):
-            _apply_unit_placement(sp["unit"], nc, float(yaw_deg))
+        for sp, (nc, yaw_deg, rot_x_deg) in zip(prep, bt_sol):
+            _apply_unit_placement(sp["unit"], nc, float(yaw_deg), float(rot_x_deg))
         final_audit = audit_driver_layout(work, shell_summary)
         if final_audit.collisions or final_audit.out_of_bounds:
             msg = f"自動配置を中止しました: '{deepest_label}' をシェル内部へはみ出し・干渉なしで収められません。"
             return False, project.model_copy(deep=True), msg
+        _polish_packed_layout(work, winning_cav_map)
         return True, work, ""
 
     fb_assigned_ports: dict[str, int] = {}

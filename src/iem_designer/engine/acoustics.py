@@ -26,6 +26,10 @@ _BRANCH_ABCD_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray
 _BRANCH_ABCD_CACHE_LOCK = threading.Lock()
 _MAX_BRANCH_CACHE = 512
 
+_REF_SPOUT_CACHE: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+_REF_SPOUT_CACHE_LOCK = threading.Lock()
+_MAX_REF_SPOUT_CACHE = 64
+
 
 def _freq_cache_key(freqs: np.ndarray) -> tuple[int, float, float, float]:
     n = int(freqs.shape[0])
@@ -437,6 +441,13 @@ def coupler_load_admittance(
 
 def _reference_spout_transfer(freqs: np.ndarray, z_src_mks: float) -> np.ndarray:
     """Reference transfer of a bare datasheet spout (2 mm x 1.5 mm, no damper) into sealed IEC 711."""
+    cache_key = (_freq_cache_key(freqs), float(z_src_mks))
+    with _REF_SPOUT_CACHE_LOCK:
+        cached = _REF_SPOUT_CACHE.get(cache_key)
+        if cached is not None:
+            _REF_SPOUT_CACHE.move_to_end(cache_key)
+            return cached
+
     rho_r, c_r, mu_r = air_properties(None)
     ref_path = AcousticPath(
         tubes=[TubeSegment(length_mm=2.0, inner_diameter_mm=1.5)],
@@ -447,7 +458,12 @@ def _reference_spout_transfer(freqs: np.ndarray, z_src_mks: float) -> np.ndarray
         freqs, coupler=CouplerSpec(coupler_type="iec711_std"), rho=rho_r, c=c_r, mu=mu_r
     )
     denom_r = a_r + b_r * y_ref + float(z_src_mks) * (c_r_el + d_r * y_ref)
-    return (1.0 / np.where(np.abs(denom_r) > 1e-18, denom_r, 1e-18 + 0j)) * h_canal_ref
+    out = (1.0 / np.where(np.abs(denom_r) > 1e-18, denom_r, 1e-18 + 0j)) * h_canal_ref
+    with _REF_SPOUT_CACHE_LOCK:
+        _REF_SPOUT_CACHE[cache_key] = out
+        if len(_REF_SPOUT_CACHE) > _MAX_REF_SPOUT_CACHE:
+            _REF_SPOUT_CACHE.popitem(last=False)
+    return out
 
 
 def evaluate_acoustic_path(

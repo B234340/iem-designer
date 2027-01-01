@@ -1,5 +1,6 @@
 """Measurement file (CSV/REW/AutoEQ) and lightweight STL template loaders."""
 
+from collections import OrderedDict
 import re
 import struct
 from pathlib import Path
@@ -9,6 +10,8 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
 _SPLIT_RE = re.compile(r"[\s,;]+")
+_CAD_MEM_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+_MAX_CAD_MEM_CACHE = 16
 
 
 def load_fr_file(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
@@ -458,7 +461,26 @@ def load_step_summary(path: Union[str, Path], max_sample_points: int = 4000) -> 
 
 def load_cad_template_summary(path: Union[str, Path]) -> dict:
     """Dispatch `.step`/`.stp` or `.stl` CAD shell template to the appropriate loader."""
-    suffix = Path(path).suffix.lower()
+    p = Path(path)
+    cache_key: Optional[tuple] = None
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns))
+        cached = _CAD_MEM_CACHE.get(cache_key)
+        if cached is not None:
+            _CAD_MEM_CACHE.move_to_end(cache_key)
+            return dict(cached)
+    except OSError:
+        cache_key = None
+
+    suffix = p.suffix.lower()
     if suffix in {".step", ".stp"}:
-        return load_step_summary(path)
-    return load_stl_summary(path)
+        res = load_step_summary(p)
+    else:
+        res = load_stl_summary(p)
+    res.setdefault("_cavity_height_map_cache", {})
+    if cache_key is not None:
+        _CAD_MEM_CACHE[cache_key] = res
+        if len(_CAD_MEM_CACHE) > _MAX_CAD_MEM_CACHE:
+            _CAD_MEM_CACHE.popitem(last=False)
+    return dict(res)

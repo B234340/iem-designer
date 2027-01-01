@@ -82,29 +82,45 @@ def run_monte_carlo_tolerance(
     freqs = np.geomspace(20.0, 20000.0, 200)
     curves: list[np.ndarray] = []
 
+    work = project.model_copy(deep=True)
+    baselines = []
+    for ch in work.channels:
+        if not ch.enabled:
+            continue
+        xo = ch.crossover
+        baselines.append((
+            ch,
+            float(ch.gain_offset_db),
+            float(xo.series_r_ohm),
+            xo.series_c_uf,
+            xo.series_l_mh,
+            xo.shunt_r_ohm,
+            xo.shunt_c_uf,
+            xo.shunt_l_mh,
+            [float(seg.length_mm) for seg in ch.acoustic.tubes],
+            float(ch.acoustic.damper_resistance_ohm),
+        ))
+
     for _ in range(max(n_runs, 5)):
-        work = project.model_copy(deep=True)
-        for ch in work.channels:
-            if not ch.enabled:
-                continue
-            ch.gain_offset_db += float(rng.normal(0.0, drv_tol_db / 2.0))
+        for ch, g0, sr0, sc0, sl0, shr0, shc0, shl0, lens0, damp0 in baselines:
+            ch.gain_offset_db = g0 + float(rng.normal(0.0, drv_tol_db / 2.0))
             xo = ch.crossover
-            if xo.series_r_ohm > 0:
-                xo.series_r_ohm *= float(1.0 + rng.normal(0.0, r_tol_pct / 200.0))
-            if xo.series_c_uf:
-                xo.series_c_uf *= float(1.0 + rng.normal(0.0, c_tol_pct / 200.0))
-            if xo.series_l_mh:
-                xo.series_l_mh *= float(1.0 + rng.normal(0.0, l_tol_pct / 200.0))
-            if xo.shunt_r_ohm:
-                xo.shunt_r_ohm *= float(1.0 + rng.normal(0.0, r_tol_pct / 200.0))
-            if xo.shunt_c_uf:
-                xo.shunt_c_uf *= float(1.0 + rng.normal(0.0, c_tol_pct / 200.0))
-            if xo.shunt_l_mh:
-                xo.shunt_l_mh *= float(1.0 + rng.normal(0.0, l_tol_pct / 200.0))
-            for seg in ch.acoustic.tubes:
-                seg.length_mm = max(1.0, seg.length_mm + float(rng.normal(0.0, bore_tol_mm / 2.0)))
-            if ch.acoustic.damper_resistance_ohm > 0:
-                ch.acoustic.damper_resistance_ohm *= float(1.0 + rng.normal(0.0, 0.08))
+            if sr0 > 0:
+                xo.series_r_ohm = sr0 * float(1.0 + rng.normal(0.0, r_tol_pct / 200.0))
+            if sc0:
+                xo.series_c_uf = sc0 * float(1.0 + rng.normal(0.0, c_tol_pct / 200.0))
+            if sl0:
+                xo.series_l_mh = sl0 * float(1.0 + rng.normal(0.0, l_tol_pct / 200.0))
+            if shr0:
+                xo.shunt_r_ohm = shr0 * float(1.0 + rng.normal(0.0, r_tol_pct / 200.0))
+            if shc0:
+                xo.shunt_c_uf = shc0 * float(1.0 + rng.normal(0.0, c_tol_pct / 200.0))
+            if shl0:
+                xo.shunt_l_mh = shl0 * float(1.0 + rng.normal(0.0, l_tol_pct / 200.0))
+            for seg, l0 in zip(ch.acoustic.tubes, lens0):
+                seg.length_mm = max(1.0, l0 + float(rng.normal(0.0, bore_tol_mm / 2.0)))
+            if damp0 > 0:
+                ch.acoustic.damper_resistance_ohm = damp0 * float(1.0 + rng.normal(0.0, 0.08))
 
         res = simulate_project(work, freqs=freqs)
         curves.append(res.total_spl_db)
@@ -270,20 +286,28 @@ def compute_csd_waterfall(
     fade_n = max(int(round(0.15e-3 * fs)), 4)
 
     slices = np.full((len(times_ms), len(csd_freqs)), -45.0, dtype=float)
+    fade_win = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade_n)))
+    valid_slices: list[int] = []
+    segs: list[np.ndarray] = []
     for si, t_ms in enumerate(times_ms):
         i0 = i_pk + int(round(float(t_ms) * fs / 1000.0))
         if i0 >= len(ir_full) - 4:
             continue
         tail_len = min(n_fft // 2, len(ir_full) - i0)
-        seg = ir_full[i0 : i0 + tail_len].copy()
-        if seg.size >= 2 * fade_n:
-            seg[:fade_n] *= 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade_n)))
-        half_hann = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, tail_len)))
-        seg *= half_hann
+        seg = np.zeros(n_fft, dtype=float)
+        part = ir_full[i0 : i0 + tail_len].copy()
+        if part.size >= 2 * fade_n:
+            part[:fade_n] *= fade_win
+        part *= 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, tail_len)))
+        seg[:tail_len] = part
+        valid_slices.append(si)
+        segs.append(seg)
 
-        spec = np.fft.rfft(seg, n=n_fft)
-        spec_db = 20.0 * np.log10(np.maximum(np.abs(spec), 1e-12))
-        slices[si] = np.interp(log_csd, log_lin, spec_db)
+    if segs:
+        specs = np.fft.rfft(np.vstack(segs), n=n_fft, axis=1)
+        specs_db = 20.0 * np.log10(np.maximum(np.abs(specs), 1e-12))
+        for si, row_db in zip(valid_slices, specs_db):
+            slices[si] = np.interp(log_csd, log_lin, row_db)
 
     ref_peak = float(np.max(slices[0])) if slices.size > 0 else 0.0
     decay_db = np.clip(slices - ref_peak, -45.0, 0.0)

@@ -11,7 +11,21 @@ _MAX_Z_CACHE_ENTRIES = 256
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
-from scipy.signal import hilbert
+
+
+def _fast_hilbert_imag(x: np.ndarray) -> np.ndarray:
+    """Exact imaginary part of analytic signal via real FFT (matches np.imag(scipy.signal.hilbert(x)))."""
+    n = int(x.shape[0])
+    if n < 2:
+        return np.zeros_like(x, dtype=float)
+    spec = np.fft.rfft(x)
+    spec[0] = 0.0
+    if n % 2 == 0:
+        spec[1:-1] *= -1j
+        spec[-1] = 0.0
+    else:
+        spec[1:] *= -1j
+    return np.fft.irfft(spec, n=n)
 
 from iem_designer.models.crossover import CrossoverNetwork
 from iem_designer.models.driver import DriverSpec
@@ -90,7 +104,7 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
                 mag_safe = np.maximum(mag_interp, 0.5)
                 grid_logf = np.linspace(float(logf[0]) - 1.0, float(logf[-1]) + 1.0, 1024)
                 grid_z = np.maximum(np.interp(grid_logf, logf, mag_safe), 0.5)
-                ph_grid = np.imag(hilbert(np.log(grid_z)))
+                ph_grid = _fast_hilbert_imag(np.log(grid_z))
                 ph = np.clip(np.interp(logf, grid_logf, ph_grid), -np.deg2rad(85.0), np.deg2rad(85.0))
                 result = (mag_safe * np.exp(1j * ph)).astype(np.complex128)
             else:
@@ -115,7 +129,7 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
                 grid_logf = np.linspace(float(logf[0]) - 1.0, float(logf[-1]) + 1.0, 1024)
                 grid_z = np.maximum(np.interp(grid_logf, logf, mag_interp), 0.5)
                 # Minimum-phase impedance angle: +Hilbert{ln|Z|} (rising Z -> inductive +phase)
-                ph_grid = np.imag(hilbert(np.log(grid_z)))
+                ph_grid = _fast_hilbert_imag(np.log(grid_z))
                 ph = np.clip(np.interp(logf, grid_logf, ph_grid), -np.deg2rad(85.0), np.deg2rad(85.0))
                 result = (mag_interp * np.exp(1j * ph)).astype(np.complex128)
             else:

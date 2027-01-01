@@ -179,6 +179,10 @@ def optimize_crossover_to_target(
         x0=np.asarray(x0, dtype=float),
         bounds=(np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)),
         method="trf",
+        x_scale="jac",
+        ftol=1e-4,
+        xtol=1e-4,
+        gtol=1e-4,
         max_nfev=max_nfev,
     )
     _apply_vector(sol.x, work)

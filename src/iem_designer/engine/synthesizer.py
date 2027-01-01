@@ -10,10 +10,13 @@ _BASE_FR_CACHE: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
 _BASE_FR_CACHE_LOCK = threading.Lock()
 _MAX_CACHE_ENTRIES = 256
 
+_DAMPED_BA_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+_DAMPED_BA_CACHE_LOCK = threading.Lock()
+_MAX_DAMPED_BA_CACHE = 256
+
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
-from scipy.signal import hilbert
 
 from iem_designer.models.driver import DriverSpec, DriverType
 from iem_designer.models.project import IEMProject
@@ -45,6 +48,21 @@ def _interp_pchip_logx(freqs: np.ndarray, x_pts: np.ndarray, y_pts: np.ndarray) 
     return np.asarray(interpolator(np.log10(freqs)), dtype=float)
 
 
+def _fast_hilbert_imag(x: np.ndarray) -> np.ndarray:
+    """Exact imaginary part of analytic signal via real FFT (matches np.imag(scipy.signal.hilbert(x)))."""
+    n = int(x.shape[0])
+    if n < 2:
+        return np.zeros_like(x, dtype=float)
+    spec = np.fft.rfft(x)
+    spec[0] = 0.0
+    if n % 2 == 0:
+        spec[1:-1] *= -1j
+        spec[-1] = 0.0
+    else:
+        spec[1:] *= -1j
+    return np.fft.irfft(spec, n=n)
+
+
 def minimum_phase_from_magnitude(freqs: np.ndarray, mag_db: np.ndarray) -> np.ndarray:
     """Estimate causal minimum phase [rad] from magnitude response [dB] via Hilbert transform.
 
@@ -64,8 +82,7 @@ def minimum_phase_from_magnitude(freqs: np.ndarray, mag_db: np.ndarray) -> np.nd
     ln_mag = grid_db * (np.log(10.0) / 20.0)
 
     # Minimum phase of a causal system: phi(w) = -Hilbert{ln|H(w)|}
-    analytic = hilbert(ln_mag)
-    min_phase_grid = -np.imag(analytic)
+    min_phase_grid = -_fast_hilbert_imag(ln_mag)
     return np.interp(logf, grid_logf, min_phase_grid)
 
 
@@ -238,16 +255,46 @@ def simulate_project(
         z_d = driver_impedance(freqs, ch.driver)
         p_base = base_driver_response(freqs, ch.driver)
         if is_ba and ch.acoustic.damper_resistance_ohm > 0.0:
-            pb_db = 20.0 * np.log10(np.maximum(np.abs(p_base), 1e-12))
-            pb_db_d = _damp_ba_resonance_db(
-                freqs, pb_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio
+            d_key = (
+                (n, float(freqs[0]), float(freqs[-1])),
+                ch.driver.id,
+                ch.driver.custom_fr_path or "",
+                ch.driver.custom_z_path or "",
+                bool(ch.driver.use_measured_fr),
+                len(ch.driver.fr_points),
+                len(ch.driver.z_points),
+                float(ch.driver.sensitivity_db_spl_at_1v),
+                float(ch.driver.dc_resistance_ohm),
+                float(ch.driver.inductance_mh),
+                float(ch.driver.resonance_hz),
+                float(ch.driver.q_factor),
+                float(ch.driver.impedance_peak_ohm),
+                float(ch.driver.low_cutoff_hz),
+                float(ch.driver.high_cutoff_hz),
+                round(float(ch.acoustic.damper_resistance_ohm), 4),
+                round(float(ch.acoustic.damper_position_ratio), 4),
             )
-            p_base = (10.0 ** (pb_db_d / 20.0)) * np.exp(1j * minimum_phase_from_magnitude(freqs, pb_db_d))
-            z_db = 20.0 * np.log10(np.maximum(np.abs(z_d), 0.5))
-            z_db_d = _damp_ba_resonance_db(
-                freqs, z_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio, strength=0.65
-            )
-            z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
+            with _DAMPED_BA_CACHE_LOCK:
+                d_cached = _DAMPED_BA_CACHE.get(d_key)
+                if d_cached is not None:
+                    _DAMPED_BA_CACHE.move_to_end(d_key)
+            if d_cached is not None:
+                p_base, z_d = d_cached
+            else:
+                pb_db = 20.0 * np.log10(np.maximum(np.abs(p_base), 1e-12))
+                pb_db_d = _damp_ba_resonance_db(
+                    freqs, pb_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio
+                )
+                p_base = (10.0 ** (pb_db_d / 20.0)) * np.exp(1j * minimum_phase_from_magnitude(freqs, pb_db_d))
+                z_db = 20.0 * np.log10(np.maximum(np.abs(z_d), 0.5))
+                z_db_d = _damp_ba_resonance_db(
+                    freqs, z_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio, strength=0.65
+                )
+                z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
+                with _DAMPED_BA_CACHE_LOCK:
+                    _DAMPED_BA_CACHE[d_key] = (p_base, z_d)
+                    if len(_DAMPED_BA_CACHE) > _MAX_DAMPED_BA_CACHE:
+                        _DAMPED_BA_CACHE.popitem(last=False)
 
         h_dd_cav = np.ones(n, dtype=np.complex128)
         if ch.acoustic.dd_cavity.enabled:

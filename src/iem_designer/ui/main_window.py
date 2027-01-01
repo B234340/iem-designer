@@ -584,8 +584,9 @@ class MainWindow(QMainWindow):
         self.transform_hud.sync_from_model()
         self.browser_tree.refresh()
         self.browser_tree.select_channel_indices([i for i, c in enumerate(self.project.channels) if c.id in ch_ids])
-        self.shell_panel.refresh_layout_only()
-        self._sync_main_3d()
+        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+        self.shell_panel.refresh_layout_only(audit=audit)
+        self._sync_main_3d(audit=audit)
         self.recalculate()
         lbl = "横並び" if mode == "side" else "上下スタック"
         self.statusBar().showMessage(f"隣接配置完了 ({lbl}): {', '.join(moved)}")
@@ -597,8 +598,9 @@ class MainWindow(QMainWindow):
         separate_drivers_adjacent(self.project, ch_ids)
         self.browser_tree.refresh()
         self.browser_tree.select_channel_indices([i for i, c in enumerate(self.project.channels) if c.id in ch_ids])
-        self.shell_panel.refresh_layout_only()
-        self._sync_main_3d()
+        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+        self.shell_panel.refresh_layout_only(audit=audit)
+        self._sync_main_3d(audit=audit)
         self.recalculate()
         self.statusBar().showMessage(f"{len(ch_ids)} ドライバの隣接配置を解除しました")
 
@@ -686,11 +688,11 @@ class MainWindow(QMainWindow):
         self._layout_refresh_timer.start()
 
     def _on_layout_refresh_timeout(self) -> None:
-        self.shell_panel.refresh_layout_only()
+        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+        self.shell_panel.refresh_layout_only(audit=audit)
         if self._pending_bore_sync_id and self.transform_hud.chk_auto_sync_bore.isChecked():
             ch_id = self._pending_bore_sync_id
             self._pending_bore_sync_id = None
-            audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
             if audit.shared_nozzle_length_mm is not None:
                 self.project.shared_nozzle.length_mm = round(float(audit.shared_nozzle_length_mm), 2)
             new_len = audit.channel_bore_lengths_mm.get(ch_id)
@@ -822,8 +824,9 @@ class MainWindow(QMainWindow):
         self._pending_bore_sync_id = ch_id
         self._layout_refresh_timer.start()
 
-    def _sync_main_3d(self) -> None:
-        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+    def _sync_main_3d(self, audit=None) -> None:
+        if audit is None:
+            audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
         coll_labels = {name for pair in audit.collisions for name in pair}
         summary = self.shell_panel._shell_summary
         pts = summary["sample_points"] if summary is not None else None
@@ -910,8 +913,9 @@ class MainWindow(QMainWindow):
     def _on_project_mutated(self) -> None:
         self.browser_tree.refresh()
         self.optimize_panel.refresh_schematic()
-        self.shell_panel.refresh_layout_only()
-        self._sync_main_3d()
+        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+        self.shell_panel.refresh_layout_only(audit=audit)
+        self._sync_main_3d(audit=audit)
         self.recalculate()
 
     def _on_project_replaced(self, new_project: IEMProject) -> None:
