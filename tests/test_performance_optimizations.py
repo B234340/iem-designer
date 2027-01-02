@@ -5,7 +5,6 @@ from PySide6.QtWidgets import QApplication
 from scipy.signal import hilbert
 
 from iem_designer.data import create_default_project, create_iem_preset
-from iem_designer.engine.circuit import _fast_hilbert_imag as _circuit_hilbert_imag
 from iem_designer.engine.diagnostics import compute_csd_waterfall, run_monte_carlo_tolerance
 from iem_designer.engine.io_measurements import load_cad_template_summary
 from iem_designer.engine.optimizer import optimize_crossover_to_target
@@ -19,7 +18,6 @@ def test_fast_hilbert_imag_matches_scipy_even_and_odd():
         x = rng.normal(size=n)
         ref = np.imag(hilbert(x))
         assert np.allclose(_fast_hilbert_imag(x), ref, atol=1e-12)
-        assert np.allclose(_circuit_hilbert_imag(x), ref, atol=1e-12)
 
 
 def test_cad_in_memory_cache_preserves_height_map_cache():

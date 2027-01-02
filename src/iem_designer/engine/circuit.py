@@ -12,21 +12,6 @@ _MAX_Z_CACHE_ENTRIES = 256
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-
-def _fast_hilbert_imag(x: np.ndarray) -> np.ndarray:
-    """Exact imaginary part of analytic signal via real FFT (matches np.imag(scipy.signal.hilbert(x)))."""
-    n = int(x.shape[0])
-    if n < 2:
-        return np.zeros_like(x, dtype=float)
-    spec = np.fft.rfft(x)
-    spec[0] = 0.0
-    if n % 2 == 0:
-        spec[1:-1] *= -1j
-        spec[-1] = 0.0
-    else:
-        spec[1:] *= -1j
-    return np.fft.irfft(spec, n=n)
-
 from iem_designer.models.crossover import CrossoverNetwork
 from iem_designer.models.driver import DriverSpec
 
@@ -52,6 +37,34 @@ def snap_to_e_series(value: float, series: str = "E12") -> float:
     ])
     idx = int(np.argmin(np.abs(np.log10(candidates) - np.log10(value))))
     return float(np.round(candidates[idx], 6))
+
+
+def _minimum_phase_rad(log10_f: np.ndarray, mag: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Impedance angle [rad] implied by a magnitude curve (rising |Z| -> inductive, positive angle).
+
+    Bode's gain-phase relation: phi(u0) = (1/pi) * integral of d ln|Z|/du * ln coth(|u - u0| / 2) du, u = ln f.
+    The end slopes continue outside the data; frequencies outside the data get the end angles.
+    """
+    u = np.asarray(log10_f, dtype=float) * np.log(10.0)
+    n_data = 1024
+    h = (u[-1] - u[0]) / n_data
+    mid = u[0] + (np.arange(n_data) + 0.5) * h
+    slope = np.diff(np.interp(np.linspace(u[0], u[-1], n_data + 1), u, np.log(mag))) / h
+    # Passive one-ports cannot rise or fall faster than an ideal coil or capacitor in the long run
+    n_end = max(int(round(np.log(2.0) / 3.0 / h)), 1)
+    n_pad = int(np.ceil(6.0 / h))
+    slope = np.concatenate([
+        np.full(n_pad, np.clip(np.mean(slope[:n_end]), -1.0, 1.0)),
+        slope,
+        np.full(n_pad, np.clip(np.mean(slope[-n_end:]), -1.0, 1.0)),
+    ])
+    dist = np.abs(np.arange(-n_pad, n_pad + 1)) * h
+    dist[n_pad] = 1.0
+    kernel = -np.log(np.tanh(dist / 2.0)) * h
+    kernel[n_pad] = h * (np.log(4.0 / h) + 1.0)  # exact integral over the singular cell
+    phase = np.convolve(slope, kernel, mode="valid") / np.pi
+    limit = np.deg2rad(85.0)
+    return np.clip(np.interp(np.log(freqs), mid, phase), -limit, limit)
 
 
 def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
@@ -98,16 +111,10 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
             if phase_deg is not None:
                 ph_interp = np.interp(np.log10(freqs), np.log10(f_z), np.unwrap(np.deg2rad(phase_deg)))
                 result = mag_interp * np.exp(1j * ph_interp)
-            elif len(freqs) >= 4:
-                logf = np.log10(freqs)
-                mag_safe = np.maximum(mag_interp, 0.5)
-                grid_logf = np.linspace(float(logf[0]) - 1.0, float(logf[-1]) + 1.0, 1024)
-                grid_z = np.maximum(np.interp(grid_logf, logf, mag_safe), 0.5)
-                ph_grid = _fast_hilbert_imag(np.log(grid_z))
-                ph = np.clip(np.interp(logf, grid_logf, ph_grid), -np.deg2rad(85.0), np.deg2rad(85.0))
-                result = (mag_safe * np.exp(1j * ph)).astype(np.complex128)
             else:
-                result = mag_interp.astype(np.complex128)
+                order = np.argsort(f_z)
+                ph = _minimum_phase_rad(np.log10(f_z[order]), np.maximum(mag_z[order], 0.5), freqs)
+                result = (np.maximum(mag_interp, 0.5) * np.exp(1j * ph)).astype(np.complex128)
         except Exception:
             pass
 
@@ -119,20 +126,11 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
         px_u, idx_u = np.unique(px, return_index=True)
         py_u = py[idx_u]
         if len(px_u) >= 2:
-            logf = np.log10(freqs)
-            mag_interp = np.maximum(
-                np.asarray(PchipInterpolator(px_u, py_u)(np.clip(logf, px_u[0], px_u[-1])), dtype=float),
-                0.5,
-            )
-            if len(freqs) >= 4:
-                grid_logf = np.linspace(float(logf[0]) - 1.0, float(logf[-1]) + 1.0, 1024)
-                grid_z = np.maximum(np.interp(grid_logf, logf, mag_interp), 0.5)
-                # Minimum-phase impedance angle: +Hilbert{ln|Z|} (rising Z -> inductive +phase)
-                ph_grid = _fast_hilbert_imag(np.log(grid_z))
-                ph = np.clip(np.interp(logf, grid_logf, ph_grid), -np.deg2rad(85.0), np.deg2rad(85.0))
-                result = (mag_interp * np.exp(1j * ph)).astype(np.complex128)
-            else:
-                result = mag_interp.astype(np.complex128)
+            pchip = PchipInterpolator(px_u, py_u)
+            grid = np.linspace(px_u[0], px_u[-1], 1025)
+            ph = _minimum_phase_rad(grid, np.maximum(pchip(grid), 0.5), freqs)
+            mag_interp = np.maximum(pchip(np.clip(np.log10(freqs), px_u[0], px_u[-1])), 0.5)
+            result = (mag_interp * np.exp(1j * ph)).astype(np.complex128)
 
     if result is None:
         r_dc = float(driver.dc_resistance_ohm)
