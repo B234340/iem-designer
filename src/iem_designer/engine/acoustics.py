@@ -481,14 +481,8 @@ def coupler_load_admittance(
         r_leak_mks = (450.0 / leak) * KNOWLES_TO_MKS
         m_leak = rho * 2.0e-3 / (np.pi * (0.6e-3 * leak) ** 2 + 1e-9)
         y_leak = 1.0 / (r_leak_mks + 1j * omega * m_leak)
+        # The shunt sits at the nozzle tip, so the load alone carries the bass loss; H_canal is unchanged
         y_term = y_term + y_leak
-        # Approximate bass-leak attenuation relative to perfectly sealed state
-        z_leak_ratio = (1.0 / y_term) / np.where(
-            np.abs((1.0 / y_term) + 0.0) > 1e-24,
-            1.0 / np.where(np.abs(y_term - y_leak) > 1e-24, y_term - y_leak, 1e-24 + 0j),
-            1e-24 + 0j,
-        )
-        h_canal = h_canal * np.clip(np.abs(z_leak_ratio), 0.05, 1.2)
 
     out = (
         y_term.astype(np.complex128),
@@ -564,12 +558,15 @@ def solve_merged_junction(
     shared_nozzle: SharedNozzleBore,
     coupler: Optional[CouplerSpec] = None,
     env: Optional[EnvironmentSpec] = None,
+    driver_z_acoust_mks: Optional[list[float]] = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """True N-branch acoustic Y-junction solver with shared exit nozzle and driver loading.
 
     Computes each branch's Thévenin equivalent `(P_oc_i, Z_out_i)` looking back into the
     driver + tube, solves the exact pressure at the merge node loaded by the shared nozzle
     and ear simulator, and returns `(total_eardrum_pressure, per_branch_contributions)`.
+    `driver_z_acoust_mks` holds each branch's driver output impedance (BA by default, as in
+    `evaluate_acoustic_path`).
     """
     rho, c, mu = air_properties(env)
     y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
@@ -591,13 +588,11 @@ def solve_merged_junction(
     h_nozzle_fwd = (1.0 / np.where(np.abs(denom_s) > 1e-24, denom_s, 1e-24 + 0j)) * h_canal
 
     # Sum Norton equivalents from all branches: I_sc_i = P_oc_i / Z_out_i
-    z_src = DEFAULT_DRIVER_Z_ACOUST_MKS
-    h_ref = _reference_spout_transfer(freqs, z_src)
-    safe_h_ref = np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
+    z_sources = driver_z_acoust_mks or [BA_DRIVER_Z_ACOUST_MKS] * len(branch_abcds)
     y_sum = y_nozzle_in.copy()
     branch_admittances: list[np.ndarray] = []
     branch_p_oc: list[np.ndarray] = []
-    for (ai, bi, ci, di), p_i in zip(branch_abcds, branch_pressures):
+    for (ai, bi, ci, di), p_i, z_src in zip(branch_abcds, branch_pressures, z_sources, strict=True):
         z_out_i = (di * z_src + bi) / np.where(np.abs(ci * z_src + ai) > 1e-24, ci * z_src + ai, 1e-24 + 0j)
         y_out_i = 1.0 / np.where(np.abs(z_out_i) > 1e-18, z_out_i, 1e-18 + 0j)
         p_oc_i = p_i / np.where(np.abs(ai + ci * z_src) > 1e-24, ai + ci * z_src, 1e-24 + 0j)
@@ -608,7 +603,9 @@ def solve_merged_junction(
     safe_y_sum = np.where(np.abs(y_sum) > 1e-24, y_sum, 1e-24 + 0j)
     contributions: list[np.ndarray] = []
     p_total = np.zeros_like(freqs, dtype=np.complex128)
-    for y_out_i, p_oc_i in zip(branch_admittances, branch_p_oc):
+    for y_out_i, p_oc_i, z_src in zip(branch_admittances, branch_p_oc, z_sources):
+        h_ref = _reference_spout_transfer(freqs, z_src)
+        safe_h_ref = np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
         p_merge_i = (p_oc_i * y_out_i) / safe_y_sum
         p_ear_i = (p_merge_i * h_nozzle_fwd) / safe_h_ref
         p_ear_i = np.where(np.isfinite(p_ear_i), p_ear_i, 0.0 + 0j)

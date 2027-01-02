@@ -222,6 +222,7 @@ class _ChannelResponse:
     p_elec: np.ndarray
     h_acoust: np.ndarray
     acoustic_db: np.ndarray
+    z_src_acoust: float
     branch_abcd: Optional[tuple]
 
 
@@ -390,6 +391,7 @@ def _compute_channel_response(
         p_elec=h_elec * h_vent * p_base,
         h_acoust=h_acoust,
         acoustic_db=20.0 * np.log10(np.maximum(np.abs(h_acoust), 1e-12)),
+        z_src_acoust=z_src_acoust,
         branch_abcd=build_branch_abcd(freqs, ch.acoustic, env=env) if merged else None,
     )
 
@@ -436,7 +438,7 @@ def simulate_project(
     # First pass: compute per-channel electrical responses and prepare Direct vs Y-merged paths
     y_total = np.zeros(n, dtype=np.complex128)
     per_channel_direct: list[tuple[str, np.ndarray]] = []
-    merge_groups: dict[str, list[tuple[str, tuple, np.ndarray]]] = {}
+    merge_groups: dict[str, list[tuple[str, tuple, np.ndarray, float]]] = {}
 
     freq_key = freqs.tobytes()
     for ch in active_channels:
@@ -454,7 +456,7 @@ def simulate_project(
             channel_impedance_ohm[ch.id] = resp.z_ch_abs.copy()
             channel_acoustic_db[ch.id] = resp.acoustic_db.copy()
         if merged:
-            merge_groups.setdefault(grp, []).append((ch.id, resp.branch_abcd, p_elec_scaled))
+            merge_groups.setdefault(grp, []).append((ch.id, resp.branch_abcd, p_elec_scaled, resp.z_src_acoust))
         else:
             per_channel_direct.append((ch.id, p_elec_scaled * resp.h_acoust))
 
@@ -486,6 +488,7 @@ def simulate_project(
         p_grp_total, contribs = solve_merged_junction(
             freqs, abcds, pressures, project.shared_nozzle,
             coupler=project.coupler, env=project.environment,
+            driver_z_acoust_mks=[it[3] for it in items],
         )
         p_total = p_total + p_grp_total
         for ch_id, p_ch in zip(ids, contribs):

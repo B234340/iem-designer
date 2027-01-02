@@ -7,11 +7,20 @@ import numpy as np
 import pytest
 
 from iem_designer.data import create_default_project, create_iem_preset
+from iem_designer.engine.acoustics import (
+    _reference_spout_transfer,
+    air_properties,
+    build_branch_abcd,
+    coupler_load_admittance,
+    evaluate_acoustic_path,
+    solve_merged_junction,
+)
 from iem_designer.engine.circuit import driver_impedance
 from iem_designer.engine.io_measurements import load_cad_template_summary, load_fr_file, load_stl_summary
 from iem_designer.engine.layout import auto_pack_drivers_checked, audit_driver_layout
 from iem_designer.engine.peq import PEQBand, evaluate_peq_response_db, format_equalizer_apo
 from iem_designer.engine.synthesizer import base_driver_response, simulate_project
+from iem_designer.models import AcousticPath, CouplerSpec, DriverType, SharedNozzleBore, TubeSegment
 
 
 @pytest.fixture
@@ -170,3 +179,68 @@ def test_peq_preamp_covers_overlapping_bands():
     assert peak + preamp <= 0.005
     assert preamp > -peak - 0.1
     assert format_equalizer_apo([PEQBand(1000.0, -3.0, 1.0)]).startswith("Preamp: ") and "-3.00" not in format_equalizer_apo([PEQBand(1000.0, -3.0, 1.0)]).splitlines()[0]
+
+
+@pytest.mark.parametrize("driver_type", [DriverType.BA, DriverType.EST, DriverType.DD])
+def test_single_branch_junction_equals_the_direct_path(driver_type):
+    project = create_default_project()
+    for other in project.channels[1:]:
+        other.enabled = False
+    ch = project.channels[0]
+    ch.driver.driver_type = driver_type
+    ch.acoustic.damper_resistance_ohm = 1500.0
+    project.shared_nozzle = SharedNozzleBore(
+        enabled=True, length_mm=0.01, inner_diameter_mm=3.0, damper_resistance_ohm=0.0
+    )
+    freqs = np.geomspace(20.0, 20000.0, 200)
+    ch.acoustic.merge_group = "Direct"
+    direct = simulate_project(project, freqs).total_spl_db
+    ch.acoustic.merge_group = "Merge A"
+    assert np.allclose(simulate_project(project, freqs).total_spl_db, direct, atol=0.05)
+
+
+def test_mixed_junction_solves_the_network_with_each_drivers_impedance():
+    freqs = np.array([60.0, 1000.0, 6000.0])
+    z_sources = [1.2e8, 4.0e8]
+    pressures = [np.ones(3, dtype=complex), np.full(3, 0.5 + 0.3j)]
+    abcds = [
+        build_branch_abcd(freqs, AcousticPath(tubes=[TubeSegment(length_mm=l, inner_diameter_mm=d)]))
+        for l, d in ((8.0, 2.0), (12.0, 1.0))
+    ]
+    _, contribs = solve_merged_junction(
+        freqs, abcds, pressures, SharedNozzleBore(enabled=False), driver_z_acoust_mks=z_sources
+    )
+    rho, c, mu = air_properties(None)
+    y_load, h_canal = coupler_load_admittance(freqs, rho=rho, c=c, mu=mu)
+    for active in range(2):
+        for k in range(3):
+            # Unknowns: junction pressure, and the volume velocity each branch delivers to the junction
+            m = np.zeros((3, 3), dtype=complex)
+            rhs = np.zeros(3, dtype=complex)
+            for i, (a, b, cc, d) in enumerate(abcds):
+                m[i, 0] = a[k] + z_sources[i] * cc[k]
+                m[i, 1 + i] = b[k] + z_sources[i] * d[k]
+            rhs[active] = pressures[active][k]
+            m[2] = [-y_load[k], 1.0, 1.0]
+            p_ear = np.linalg.solve(m, rhs)[0] * h_canal[k]
+            expected = p_ear / _reference_spout_transfer(freqs, z_sources[active])[k]
+            assert contribs[active][k] == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("leak", [0.25, 0.5])
+def test_seal_leak_acts_once_as_a_parallel_load(leak):
+    freqs = np.array([30.0, 60.0, 100.0, 1000.0])
+    rho, c, mu = air_properties(None)
+    path = AcousticPath(tubes=[TubeSegment(length_mm=0.01, inner_diameter_mm=3.0)])
+    z_src = 4.0e8
+    sealed, leaky = CouplerSpec(seal_leak_ratio=0.0), CouplerSpec(seal_leak_ratio=leak)
+    y0, h0 = coupler_load_admittance(freqs, sealed, rho, c, mu)
+    y1, h1 = coupler_load_admittance(freqs, leaky, rho, c, mu)
+    assert np.allclose(h0, h1)
+    expected = 20.0 * np.log10(np.abs((1.0 + z_src * y0) / (1.0 + z_src * y1)))
+    got = 20.0 * np.log10(np.abs(
+        evaluate_acoustic_path(freqs, path, leaky, driver_z_acoust_mks=z_src)
+        / evaluate_acoustic_path(freqs, path, sealed, driver_z_acoust_mks=z_src)
+    ))
+    assert np.allclose(got, expected, atol=0.05)
+    assert got[0] < -3.0
