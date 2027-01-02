@@ -129,7 +129,15 @@ def build_cavity_field(
         labels, _ = label(gap > seal_r)
         sizes = np.bincount(labels.ravel())
         sizes[0] = 0
-        sizes[labels[0, 0, 0]] = 0
+        for face in (
+            labels[0, :, :],
+            labels[-1, :, :],
+            labels[:, 0, :],
+            labels[:, -1, :],
+            labels[:, :, 0],
+            labels[:, :, -1],
+        ):
+            sizes[face] = 0
         best = int(np.argmax(sizes))
         if float(sizes[best]) * voxel_mm**3 < 100.0:
             continue
@@ -159,6 +167,65 @@ def build_cavity_field(
     surface = _mesh_surface_points(tri[result.sample(mid) + reach > -1.0])
     result.wall_pts = surface[result.sample(surface) > -1.0]
     return result
+
+
+def carve_keepouts_from_cavity(field: CavityField, keepouts: list[DriverChannel]) -> CavityField:
+    """Subtract oriented keep-out boxes (PCB, connector sockets) from a cavity SDF.
+
+    Modifies clearance so both native C++ and Python optimizers automatically keep drivers
+    and sound bores clear of fixed internal hardware with zero ABI changes.
+    """
+    if not keepouts:
+        return field
+    nx, ny, nz = field.clearance.shape
+    xs = field.origin[0] + np.arange(nx, dtype=np.float64) * field.voxel_mm
+    ys = field.origin[1] + np.arange(ny, dtype=np.float64) * field.voxel_mm
+    zs = field.origin[2] + np.arange(nz, dtype=np.float64) * field.voxel_mm
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    clearance = field.clearance.astype(np.float64, copy=True)
+
+    for kb in keepouts:
+        pl = kb.placement
+        ctr = np.array([pl.x_mm, pl.y_mm, pl.z_mm], dtype=np.float64)
+        half = np.array(
+            [kb.driver.pkg_length_mm, kb.driver.pkg_width_mm, kb.driver.pkg_height_mm],
+            dtype=np.float64,
+        ) * 0.5
+        rx, ry, rz = np.radians([pl.rot_x_deg, pl.rot_y_deg, pl.yaw_deg])
+        cx, sx = np.cos(rx), np.sin(rx)
+        cy, sy = np.cos(ry), np.sin(ry)
+        cz, sz = np.cos(rz), np.sin(rz)
+        rot = np.array(
+            [
+                [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+                [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+                [-sy, cy * sx, cy * cx],
+            ],
+            dtype=np.float64,
+        )
+        # Transform voxel centers into keep-out box local frame (R^T * (p - c))
+        dx = gx - ctr[0]
+        dy = gy - ctr[1]
+        dz = gz - ctr[2]
+        lx = np.abs(rot[0, 0] * dx + rot[1, 0] * dy + rot[2, 0] * dz) - half[0]
+        ly = np.abs(rot[0, 1] * dx + rot[1, 1] * dy + rot[2, 1] * dz) - half[1]
+        lz = np.abs(rot[0, 2] * dx + rot[1, 2] * dy + rot[2, 2] * dz) - half[2]
+        # Exact signed distance outside box (negative inside, positive outside)
+        ox = np.maximum(lx, 0.0)
+        oy = np.maximum(ly, 0.0)
+        oz = np.maximum(lz, 0.0)
+        outside = np.sqrt(ox * ox + oy * oy + oz * oz)
+        inside = np.minimum(np.maximum(lx, np.maximum(ly, lz)), 0.0)
+        d_out = outside + inside
+        clearance = np.minimum(clearance, d_out)
+
+    return CavityField(
+        origin=field.origin.copy(),
+        voxel_mm=field.voxel_mm,
+        clearance=np.ascontiguousarray(clearance, dtype=np.float32),
+        volume_mm3=float(np.count_nonzero(clearance > 0.0)) * field.voxel_mm**3,
+        wall_pts=field.wall_pts,
+    )
 
 
 @dataclass

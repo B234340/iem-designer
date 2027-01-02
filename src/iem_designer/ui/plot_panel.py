@@ -250,6 +250,8 @@ class PlotPanel(QWidget):
         self._sweep_curves: dict[str, pg.PlotDataItem] = {}
         self._last_top_mode: Optional[int] = None
         self._last_bot_mode: Optional[int] = None
+        self._fr_y_manual: bool = False
+        self.fr_plot.vb.sigRangeChangedManually.connect(self._on_fr_range_changed_manually)
 
         # Hide secondary Z plot by default so FR gets maximum vertical breathing room
         self.z_plot.setVisible(False)
@@ -260,6 +262,10 @@ class PlotPanel(QWidget):
         self._proxy = pg.SignalProxy(
             self.fr_plot.scene().sigMouseMoved, rateLimit=30, slot=self._on_mouse_moved
         )
+
+    def _on_fr_range_changed_manually(self, mask=None) -> None:
+        if mask is None or (len(mask) >= 2 and mask[1]):
+            self._fr_y_manual = True
 
     def _on_toggle_z_plot(self, show: bool) -> None:
         self.z_plot.setVisible(show)
@@ -395,6 +401,8 @@ class PlotPanel(QWidget):
         bot_mode = self.combo_bot_mode.currentIndex()
 
         if top_mode != self._last_top_mode or bot_mode != self._last_bot_mode:
+            if top_mode != self._last_top_mode:
+                self._fr_y_manual = False
             self._clear_dynamic_curves()
             self._last_top_mode = top_mode
             self._last_bot_mode = bot_mode
@@ -420,6 +428,12 @@ class PlotPanel(QWidget):
                     item = self._channel_fr_curves.pop(k)
                     self.fr_legend.removeItem(item)
                     self.fr_plot.removeItem(item)
+            active_z_keys = set(res.channel_spl_db.keys()) if (bot_mode == 2 and self.chk_show_drivers.isChecked()) else set()
+            for k in list(self._channel_z_curves.keys()):
+                if k not in active_z_keys:
+                    item = self._channel_z_curves.pop(k)
+                    self.z_legend.removeItem(item)
+                    self.z_plot.removeItem(item)
 
         self.fr_legend.clear()
         self.z_legend.clear()
@@ -501,7 +515,7 @@ class PlotPanel(QWidget):
                 self.fr_legend.addItem(cs, s_name)
 
             finite_fr = res.total_spl_db[np.isfinite(res.total_spl_db)]
-            if finite_fr.size > 0 and float(finite_fr.max()) > -40:
+            if not self._fr_y_manual and finite_fr.size > 0 and float(finite_fr.max()) > -40:
                 y_max = max(float(finite_fr.max()) + 8.0, 110.0)
                 y_min = min(float(finite_fr.min()) - 10.0, y_max - 42.0)
                 self.fr_plot.setYRange(y_min, y_max, padding=0.02)
@@ -625,13 +639,24 @@ class PlotPanel(QWidget):
             self.z_legend.addItem(self.z_total_curve, f"インパルス (減衰20dB: {td.ringing_decay_20db_ms:.2f}ms)")
             self.z_legend.addItem(self.step_curve, "ステップ応答")
             if show_drv:
+                active_ir_keys = set(td.channel_impulses.keys())
+                for k in list(self._channel_z_curves.keys()):
+                    if k not in active_ir_keys:
+                        item = self._channel_z_curves.pop(k)
+                        self.z_legend.removeItem(item)
+                        self.z_plot.removeItem(item)
                 for idx, (ch_id, ch_ir) in enumerate(td.channel_impulses.items()):
                     color = QColor(CHANNEL_COLORS[idx % len(CHANNEL_COLORS)])
                     color.setAlpha(155)
-                    c = self.z_plot.plot(pen=pg.mkPen(color, width=1.1))
+                    pen = pg.mkPen(color, width=1.1)
+                    c = self._channel_z_curves.get(ch_id)
+                    if c is None:
+                        c = self.z_plot.plot(pen=pen)
+                        self._channel_z_curves[ch_id] = c
+                    else:
+                        c.setPen(pen)
                     c.setData(td.time_ms, ch_ir)
                     self.z_legend.addItem(c, labels.get(ch_id, ch_id))
-                    self._channel_z_curves[ch_id] = c
             self.z_plot.setXRange(0.0, float(td.time_ms[-1]), padding=0.01)
             self.z_plot.setYRange(-1.15, 1.15, padding=0.02)
         else:

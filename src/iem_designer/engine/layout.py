@@ -10,7 +10,7 @@ from typing import Optional, Union
 import numpy as np
 
 from iem_designer.models.driver import DriverSpec
-from iem_designer.models.project import DriverChannel, IEMProject, with_transformers
+from iem_designer.models.project import DriverChannel, IEMProject, keepout_bodies, with_transformers
 
 from .native_accel import (
     is_native_enabled,
@@ -814,7 +814,7 @@ def audit_driver_layout(
         ch.acoustic.merge_group and ch.acoustic.merge_group != "Direct"
         for ch in active
     )
-    shared_throat_mm = 3.8 if any_merged else 0.0
+    shared_throat_mm = float(project.shared_nozzle.length_mm) if any_merged else 0.0
     if any_merged:
         result.shared_nozzle_length_mm = shared_throat_mm
 
@@ -844,6 +844,18 @@ def audit_driver_layout(
             eff_r = min(own_r, r_port) * (0.72 if len(items) > 1 else 0.96)
             ch_to_port_info[c.id] = (p_center, eff_r)
 
+    adj_members: dict[str, list[np.ndarray]] = {}
+    for ch in active:
+        ag = ch.placement.adjacent_group
+        if ag:
+            adj_members.setdefault(ag, []).append(
+                np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm], dtype=float)
+            )
+    adj_centers: dict[str, np.ndarray] = {
+        ag: np.mean(pts, axis=0) for ag, pts in adj_members.items() if len(pts) >= 2
+    }
+
+    routed_tubes: list[tuple[str, np.ndarray, float]] = []
     for i, (ch, lo, hi) in enumerate(aabbs):
         if ch.driver.driver_type.value == "BCD":
             # Bone Conduction drivers couple directly to the shell wall (no sound-bore tube)
@@ -856,7 +868,9 @@ def audit_driver_layout(
                 float(np.clip((ch.acoustic.tubes[0].inner_diameter_mm if ch.acoustic.tubes else 1.5) * 0.5 + 0.16, 0.48, 1.25)),
             ),
         )
-        sp_pt, sp_dir = _driver_spout_pose(ch, center, port_center)
+        ag = ch.placement.adjacent_group
+        aim_pt = nozzle_exit + (center - adj_centers[ag]) if (ag and ag in adj_centers) else port_center
+        sp_pt, sp_dir = _driver_spout_pose(ch, center, aim_pt)
         other_boxes = [(b_lo, b_hi) for j, (_, b_lo, b_hi) in enumerate(aabbs) if j != i]
         curve = route_flexible_bore_curve(
             sp_pt - 0.35 * sp_dir,
@@ -865,46 +879,76 @@ def audit_driver_layout(
             end_dir=nozzle_dir,
             tube_r=tube_r,
             obstacle_boxes=other_boxes,
+            obstacle_tubes=[(c_pts, c_r) for _, c_pts, c_r in routed_tubes],
             n_pts=18,
         )
-        dist = bezier_curve_length_mm(curve)
         is_merged = any_merged and ch.acoustic.merge_group and ch.acoustic.merge_group != "Direct"
+        if not is_merged:
+            for prev_lbl, prev_pts, prev_r in routed_tubes:
+                # Ignore the final 1.5 mm near the nozzle mouth where bores naturally converge
+                c_mid = curve[:-3]
+                p_mid = prev_pts[:-3]
+                if len(c_mid) > 0 and len(p_mid) > 0:
+                    d_mat = np.linalg.norm(c_mid[:, None, :] - p_mid[None, :, :], axis=-1)
+                    if float(np.min(d_mat)) < (tube_r + prev_r - 0.15):
+                        result.warnings.append(f"Tube clearance: '{ch.label}' approaches '{prev_lbl}'")
+        routed_tubes.append((ch.label, curve, tube_r))
+        dist = bezier_curve_length_mm(curve)
         if is_merged:
             result.channel_bore_lengths_mm[ch.id] = max(round(dist - shared_throat_mm, 2), 2.0)
         else:
             result.channel_bore_lengths_mm[ch.id] = max(round(dist, 2), 3.0)
 
-    adj_members: dict[str, list[np.ndarray]] = {}
-    for ch in active:
-        ag = ch.placement.adjacent_group
-        if ag:
-            adj_members.setdefault(ag, []).append(
-                np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm], dtype=float)
-            )
-    adj_centers: dict[str, np.ndarray] = {
-        ag: np.mean(pts, axis=0) for ag, pts in adj_members.items() if len(pts) >= 2
-    }
-
+    ko_list = keepout_bodies(project)
+    check_aabbs = [*aabbs, *[(kb, *_driver_aabb(kb)) for kb in ko_list]]
     solid_obbs: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, float]]] = []
-    for ch, lo, hi in aabbs:
+    for ch, lo, hi in check_aabbs:
         center = 0.5 * (lo + hi)
         port_center = ch_to_port_info[ch.id][0] if ch.id in ch_to_port_info else nozzle_exit
         ag = ch.placement.adjacent_group
         aim_pt = nozzle_exit + (center - adj_centers[ag]) if (ag and ag in adj_centers) else port_center
         solid_obbs.append(_driver_solid_obbs(ch, center, aim_pt))
 
-    for i in range(len(aabbs)):
-        ch_a = aabbs[i][0]
-        for j in range(i + 1, len(aabbs)):
-            ch_b = aabbs[j][0]
+    for i in range(len(check_aabbs)):
+        ch_a = check_aabbs[i][0]
+        for j in range(i + 1, len(check_aabbs)):
+            ch_b = check_aabbs[j][0]
             if _solid_obbs_overlap(solid_obbs[i], solid_obbs[j]):
                 result.collisions.append((ch_a.label, ch_b.label))
                 result.warnings.append(f"Collision: '{ch_a.label}' overlaps '{ch_b.label}'")
 
-    if shell_summary and "bounds_min" in shell_summary and "bounds_max" in shell_summary:
+    cavity_field = None
+    if shell_summary:
+        raw_v = shell_summary.get("mesh_vertices")
+        raw_f = shell_summary.get("mesh_faces")
+        if raw_v is not None and raw_f is not None and len(raw_f) > 0:
+            try:
+                from .layout_optimizer import build_cavity_field
+
+                cavity_field = build_cavity_field(
+                    np.asarray(raw_v, dtype=float),
+                    np.asarray(raw_f, dtype=np.int64),
+                    nozzle_exit,
+                    nozzle_dir,
+                )
+            except Exception:
+                cavity_field = None
+
+    if cavity_field is not None:
+        for ch, lo, hi in check_aabbs:
+            # Sample the 8 corners of the body AABB inside the hollow shell's SDF
+            corners = np.array(
+                [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
+                dtype=float,
+            )
+            c_min = float(np.min(cavity_field.sample(corners)))
+            if c_min < -0.35:
+                result.out_of_bounds.append(ch.label)
+                result.warnings.append(f"Out of cavity: '{ch.label}' protrudes outside shell wall ({c_min:.2f} mm)")
+    elif shell_summary and "bounds_min" in shell_summary and "bounds_max" in shell_summary:
         s_min = np.asarray(shell_summary["bounds_min"], dtype=float)
         s_max = np.asarray(shell_summary["bounds_max"], dtype=float)
-        for ch, lo, hi in aabbs:
+        for ch, lo, hi in check_aabbs:
             if np.any(lo < s_min) or np.any(hi > s_max):
                 result.out_of_bounds.append(ch.label)
                 result.warnings.append(f"Out of bounds: '{ch.label}' extends outside shell bbox")
@@ -1134,7 +1178,11 @@ def _auto_pack_global(
     cavity = _cavity_field_for(shell_summary, nozzle, nozzle_dir)
     if cavity is None:
         return None
-    from .layout_optimizer import LayoutModel, Tolerances, optimize_layout
+    from .layout_optimizer import LayoutModel, Tolerances, carve_keepouts_from_cavity, optimize_layout
+
+    ko_list = keepout_bodies(project)
+    if ko_list:
+        cavity = carve_keepouts_from_cavity(cavity, ko_list)
 
     buckets: dict[str, list[int]] = {}
     for i, ch in enumerate(active):
@@ -1303,7 +1351,7 @@ def auto_pack_drivers_checked(
 
     # Sort largest package volume first so woofer / DD / clusters secure the widest deep cavity
     units.sort(key=lambda u: u["pkg_l"] * u["pkg_w"] * u["pkg_h"], reverse=True)
-    placed_boxes: list[tuple[np.ndarray, np.ndarray]] = []
+    placed_boxes: list[tuple[np.ndarray, np.ndarray]] = [_driver_aabb(kb) for kb in keepout_bodies(project)]
     placed_tubes: list[tuple[np.ndarray, float]] = []
     center = 0.5 * (s_min + s_max)
 
@@ -2254,19 +2302,35 @@ def estimate_internal_cavity_volume_mm3(
         if raw_v is not None and raw_f is not None and len(raw_f) > 0:
             v = np.asarray(raw_v, dtype=np.float64)
             f = np.asarray(raw_f, dtype=np.int64)
-            v0 = v[f[:, 0]]
-            v1 = v[f[:, 1]]
-            v2 = v[f[:, 2]]
-            vol_outer = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))) / 6.0
-            if np.isfinite(vol_outer) and vol_outer > 50.0:
-                gross_cavity = vol_outer * 0.62
+            from .layout_optimizer import build_cavity_field
+
+            nozzle_exit = np.asarray(
+                getattr(project.shell, "nozzle_exit_mm", (0.0, 0.0, 0.0)),
+                dtype=float,
+            )
+            nozzle_dir = np.asarray(
+                getattr(project.shell, "nozzle_normal_mm", (1.0, 0.0, 0.0)),
+                dtype=float,
+            )
+            n_norm = float(np.linalg.norm(nozzle_dir))
+            nozzle_dir = nozzle_dir / n_norm if n_norm > 1e-9 else np.array([1.0, 0.0, 0.0])
+            cavity = build_cavity_field(v, f, nozzle_exit, nozzle_dir)
+            if cavity is not None and np.isfinite(cavity.volume_mm3) and cavity.volume_mm3 > 50.0:
+                gross_cavity = float(cavity.volume_mm3)
+            else:
+                v0 = v[f[:, 0]]
+                v1 = v[f[:, 1]]
+                v2 = v[f[:, 2]]
+                vol_outer = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))) / 6.0
+                if np.isfinite(vol_outer) and vol_outer > 50.0:
+                    gross_cavity = vol_outer * 0.62
         elif "dimensions_mm" in shell_summary:
             dx, dy, dz = [float(v) for v in shell_summary["dimensions_mm"]]
             # Organic IEM shell fills ~35% of its outer AABB with usable internal cavity
             gross_cavity = dx * dy * dz * 0.35
 
     used = 0.0
-    for ch in with_transformers(project.channels):
+    for ch in [*with_transformers(project.channels), *keepout_bodies(project)]:
         if not ch.enabled:
             continue
         if ch.driver.driver_type.value == "DD":
@@ -2309,32 +2373,127 @@ def _box_triangles(center: np.ndarray, size: np.ndarray) -> list[tuple[np.ndarra
     return [(v[a], v[b], v[c]) for a, b, c in faces]
 
 
+def _sample_radii_along_curve(curve: np.ndarray, tubes) -> np.ndarray:
+    """Map multi-segment TubeSegment inner diameters along curve arc length."""
+    n = len(curve)
+    if not tubes:
+        return np.full(n, 0.75, dtype=float)
+    radii_seg = [max(float(t.inner_diameter_mm) * 0.5, 0.30) for t in tubes]
+    if len(radii_seg) == 1 or n <= 1:
+        return np.full(n, radii_seg[0], dtype=float)
+    lens = np.maximum(np.array([float(t.length_mm) for t in tubes], dtype=float), 0.1)
+    seg_fracs = np.cumsum(lens) / float(np.sum(lens))
+    diffs = np.linalg.norm(np.diff(curve, axis=0), axis=1)
+    arc = np.concatenate([[0.0], np.cumsum(diffs)])
+    total = float(arc[-1]) if float(arc[-1]) > 1e-6 else 1.0
+    u = arc / total
+    out = np.empty(n, dtype=float)
+    for i, ui in enumerate(u):
+        idx = int(np.searchsorted(seg_fracs, ui, side="left"))
+        out[i] = radii_seg[min(idx, len(radii_seg) - 1)]
+    return out
+
+
+def _cylinder_triangles(
+    center: np.ndarray,
+    rot: np.ndarray,
+    radius: float,
+    height: float,
+    z_offset: float = 0.0,
+    sides: int = 20,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Generate a closed, watertight 2-manifold cylinder aligned to local Z."""
+    hz = height * 0.5
+    angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
+    local_b = np.column_stack([radius * np.cos(angles), radius * np.sin(angles), np.full(sides, z_offset - hz)])
+    local_t = np.column_stack([radius * np.cos(angles), radius * np.sin(angles), np.full(sides, z_offset + hz)])
+    rb = center[None, :] + (local_b @ rot.T)
+    rt = center[None, :] + (local_t @ rot.T)
+    cb = center + rot @ np.array([0.0, 0.0, z_offset - hz])
+    ct = center + rot @ np.array([0.0, 0.0, z_offset + hz])
+    tris: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for i in range(sides):
+        j = (i + 1) % sides
+        tris.append((rb[i], rb[j], rt[j]))
+        tris.append((rb[i], rt[j], rt[i]))
+        tris.append((cb, rb[j], rb[i]))
+        tris.append((ct, rt[i], rt[j]))
+    return tris
+
+
+def _swept_tube_triangles(
+    curve: np.ndarray,
+    radii: np.ndarray,
+    sides: int = 14,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Generate a continuous, closed, watertight 2-manifold tube along a polyline using Bishop frames."""
+    n = len(curve)
+    if n < 2:
+        return []
+    tangents = np.zeros_like(curve, dtype=float)
+    tangents[0] = curve[1] - curve[0]
+    tangents[-1] = curve[-1] - curve[-2]
+    if n > 2:
+        tangents[1:-1] = curve[2:] - curve[:-2]
+    t_norms = np.linalg.norm(tangents, axis=1, keepdims=True)
+    tangents = tangents / np.maximum(t_norms, 1e-9)
+
+    ref = np.array([0.0, 0.0, 1.0]) if abs(tangents[0, 2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    normal = np.cross(tangents[0], ref)
+    normal /= max(float(np.linalg.norm(normal)), 1e-9)
+
+    angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
+    ca = np.cos(angles)[:, None]
+    sa = np.sin(angles)[:, None]
+    rings: list[np.ndarray] = []
+    for i in range(n):
+        ti = tangents[i]
+        if i > 0:
+            # Parallel transport previous normal onto plane perpendicular to ti
+            normal = normal - float(np.dot(normal, ti)) * ti
+            nl = float(np.linalg.norm(normal))
+            if nl < 1e-6:
+                alt = np.array([0.0, 0.0, 1.0]) if abs(ti[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+                normal = np.cross(ti, alt)
+                nl = max(float(np.linalg.norm(normal)), 1e-9)
+            normal = normal / nl
+        binormal = np.cross(ti, normal)
+        r = float(max(radii[i], 0.25))
+        ring = curve[i][None, :] + r * (ca * normal[None, :] + sa * binormal[None, :])
+        rings.append(ring)
+
+    tris: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for i in range(n - 1):
+        r0, r1 = rings[i], rings[i + 1]
+        for s in range(sides):
+            sn = (s + 1) % sides
+            tris.append((r0[s], r0[sn], r1[sn]))
+            tris.append((r0[s], r1[sn], r1[s]))
+    # End caps (closed manifold)
+    c0, c1 = curve[0], curve[-1]
+    for s in range(sides):
+        sn = (s + 1) % sides
+        tris.append((c0, rings[0][sn], rings[0][s]))
+        tris.append((c1, rings[-1][s], rings[-1][sn]))
+    return tris
+
+
+def _is_circular_driver(ch: DriverChannel) -> bool:
+    t = ch.driver.driver_type.value
+    if t in ("DD", "PLANAR"):
+        return True
+    if t == "BCD" and not ch.is_transformer and ch.driver.role != "Keep-out":
+        return abs(float(ch.driver.pkg_length_mm) - float(ch.driver.pkg_width_mm)) <= 0.6
+    return False
+
+
 def _tube_triangles(
     p0: np.ndarray,
     p1: np.ndarray,
     radius: float,
     sides: int = 8,
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    axis = p1 - p0
-    length = float(np.linalg.norm(axis))
-    if length < 1e-4:
-        return []
-    z_dir = axis / length
-    ref = np.array([0.0, 0.0, 1.0]) if abs(z_dir[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
-    x_dir = np.cross(z_dir, ref)
-    x_dir /= np.linalg.norm(x_dir)
-    y_dir = np.cross(z_dir, x_dir)
-
-    angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
-    ring0 = [p0 + radius * (np.cos(a) * x_dir + np.sin(a) * y_dir) for a in angles]
-    ring1 = [p1 + radius * (np.cos(a) * x_dir + np.sin(a) * y_dir) for a in angles]
-
-    tris: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    for i in range(sides):
-        j = (i + 1) % sides
-        tris.append((ring0[i], ring0[j], ring1[j]))
-        tris.append((ring0[i], ring1[j], ring1[i]))
-    return tris
+    return _swept_tube_triangles(np.vstack([p0, p1]), np.array([radius, radius], dtype=float), sides=sides)
 
 
 def _rotated_box_triangles(
@@ -2410,19 +2569,23 @@ def _resolve_channel_export_geometry(
 
 
 def export_layout_guide_stl(project: IEMProject, output_path: Union[str, Path]) -> Path:
-    """Export rotated driver boxes and routed distributed-port sound-bore tubes as a Binary STL."""
+    """Export watertight driver shapes, keep-outs, stepped bores, and Y-junction trunks as Binary STL."""
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     nozzle_exit, nozzle_dir, ch_to_port_info, aabbs, adj_centers = _resolve_channel_export_geometry(project)
+    ko_list = keepout_bodies(project)
+    all_bodies = [*aabbs, *[(kb, *_driver_aabb(kb)) for kb in ko_list]]
+    merged_groups_emitted: dict[str, tuple[np.ndarray, float]] = {}
 
     triangles: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    for i, (ch, lo, hi) in enumerate(aabbs):
+    for i, (ch, lo, hi) in enumerate(all_bodies):
         center = 0.5 * (lo + hi)
         size = np.array([ch.driver.pkg_length_mm, ch.driver.pkg_width_mm, ch.driver.pkg_height_mm], dtype=float)
         port_center, eff_r = ch_to_port_info.get(ch.id, (nozzle_exit, 0.75))
         ag = ch.placement.adjacent_group
         aim_pt = nozzle_exit + (center - adj_centers[ag]) if (ag and ag in adj_centers) else port_center
-        align = "z" if ch.driver.driver_type.value in ("DD", "PLANAR") else "x"
+        is_circ = _is_circular_driver(ch)
+        align = "z" if is_circ else "x"
         rot = build_compact_driver_rotation(
             aim_pt - center,
             align_axis=align,
@@ -2430,26 +2593,50 @@ def export_layout_guide_stl(project: IEMProject, output_path: Union[str, Path]) 
             rot_y_deg=float(ch.placement.rot_y_deg),
             rot_z_deg=float(ch.placement.yaw_deg),
         )
-        triangles.extend(_rotated_box_triangles(center, rot, size))
+        if is_circ:
+            r_body = max(float(size[0]) * 0.5, 2.0)
+            h_body = max(float(size[2]), 2.0)
+            triangles.extend(_cylinder_triangles(center, rot, r_body, h_body, sides=20))
+            if ch.driver.driver_type.value == "DD":
+                triangles.extend(
+                    _cylinder_triangles(center, rot, r_body * 0.62, h_body * 0.34, z_offset=-0.37 * h_body, sides=16)
+                )
+        else:
+            triangles.extend(_rotated_box_triangles(center, rot, size))
 
-        if ch.driver.driver_type.value == "BCD":
+        if ch.driver.driver_type.value == "BCD" or ch.is_transformer:
             continue
-        radius = max(float(ch.acoustic.tubes[0].inner_diameter_mm) * 0.5, 0.35) if ch.acoustic.tubes else 0.75
+        grp = ch.acoustic.merge_group
+        is_merged = bool(project.shared_nozzle.enabled) and bool(grp) and grp != "Direct"
+        end_pt = (
+            port_center - float(project.shared_nozzle.length_mm) * nozzle_dir
+            if is_merged
+            else port_center - 0.28 * nozzle_dir
+        )
+        if is_merged and grp not in merged_groups_emitted:
+            merged_groups_emitted[grp] = (port_center, float(project.shared_nozzle.inner_diameter_mm) * 0.5)
         sp_pt, sp_dir = _driver_spout_pose(ch, center, aim_pt)
-        other_boxes = [(b_lo, b_hi) for j, (_, b_lo, b_hi) in enumerate(aabbs) if j != i]
+        other_boxes = [(b_lo, b_hi) for j, (_, b_lo, b_hi) in enumerate(all_bodies) if j != i]
         curve = route_flexible_bore_curve(
             sp_pt - 0.35 * sp_dir,
-            port_center - 0.28 * nozzle_dir,
+            end_pt,
             start_dir=sp_dir,
             end_dir=nozzle_dir,
             tube_r=eff_r,
             obstacle_boxes=other_boxes,
             n_pts=14,
         )
-        for k in range(len(curve) - 1):
-            triangles.extend(_tube_triangles(curve[k], curve[k + 1], radius=radius, sides=8))
+        radii = _sample_radii_along_curve(curve, ch.acoustic.tubes)
+        triangles.extend(_swept_tube_triangles(curve, radii, sides=14))
 
-    header = b"IEM Designer Curved Bore & Driver Guide".ljust(80, b"\x00")
+    # Emit single shared Y-junction exit trunk per merge group
+    for _grp, (p_center, r_trunk) in merged_groups_emitted.items():
+        j_pt = p_center - float(project.shared_nozzle.length_mm) * nozzle_dir
+        t_end = p_center - 0.28 * nozzle_dir
+        trunk = np.vstack([j_pt, t_end])
+        triangles.extend(_swept_tube_triangles(trunk, np.array([r_trunk, r_trunk], dtype=float), sides=16))
+
+    header = b"IEM Designer Watertight Guide & Bores".ljust(80, b"\x00")
     chunks = [header, struct.pack("<I", len(triangles))]
     for v0, v1, v2 in triangles:
         normal = np.cross(v1 - v0, v2 - v0)
@@ -2472,7 +2659,7 @@ def export_layout_guide_stl(project: IEMProject, output_path: Union[str, Path]) 
 
 
 def export_fusion360_script(project: IEMProject, output_path: Union[str, Path]) -> Path:
-    """Export an Autodesk Fusion 360 Python API script to build driver boxes and curved bores."""
+    """Export an Autodesk Fusion 360 Python API script to build driver/keep-out bodies and cut curved bores."""
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     nx, ny, nz = (project.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3]
@@ -2480,6 +2667,35 @@ def export_fusion360_script(project: IEMProject, output_path: Union[str, Path]) 
     lines = [
         '"""Auto-generated by IEM Designer — Run inside Autodesk Fusion 360 Scripts & Add-Ins."""',
         "import adsk.core, adsk.fusion, traceback",
+        "",
+        "def _add_ref_box(root, name, cx, cy, cz, lx, wy, hz):",
+        "    tbm = adsk.fusion.TemporaryBRepManager.get()",
+        "    ctr = adsk.core.Point3D.create(cx, cy, cz)",
+        "    obb = adsk.core.OrientedBoundingBox3D.create(",
+        "        ctr,",
+        "        adsk.core.Vector3D.create(1, 0, 0),",
+        "        adsk.core.Vector3D.create(0, 1, 0),",
+        "        lx, wy, hz,",
+        "    )",
+        "    solid = tbm.createBox(obb)",
+        "    base = root.features.baseFeatures.add()",
+        "    base.startEdit()",
+        "    body = root.bRepBodies.add(solid, base)",
+        "    body.name = name",
+        "    base.finishEdit()",
+        "",
+        "def _add_bore_pipe(root, sketches, xy, pts_cm, dia_cm, cut_shell):",
+        "    sk = sketches.add(xy)",
+        "    pts = adsk.core.ObjectCollection.create()",
+        "    for x, y, z in pts_cm:",
+        "        pts.add(adsk.core.Point3D.create(x, y, z))",
+        "    spline = sk.sketchCurves.sketchFittedSplines.add(pts)",
+        "    path = root.features.createPath(spline)",
+        "    pipes = root.features.pipeFeatures",
+        "    op = adsk.fusion.FeatureOperations.CutFeatureOperation if cut_shell else adsk.fusion.FeatureOperations.NewBodyFeatureOperation",
+        "    pipe_in = pipes.createInput(path, op)",
+        "    pipe_in.sectionSize = adsk.core.ValueInput.createByReal(dia_cm)",
+        "    pipes.add(pipe_in)",
         "",
         "def run(context):",
         "    ui = None",
@@ -2490,45 +2706,66 @@ def export_fusion360_script(project: IEMProject, output_path: Union[str, Path]) 
         "        root = design.rootComponent",
         "        sketches = root.sketches",
         "        xy = root.xYConstructionPlane",
+        "        cut_shell = root.bRepBodies.count > 0",
         "        # All Fusion internal API units are centimeters (mm * 0.1)",
         f"        nozzle = adsk.core.Point3D.create({nx*0.1:.4f}, {ny*0.1:.4f}, {nz*0.1:.4f})",
     ]
     nozzle_exit, nozzle_dir, ch_to_port_info, aabbs, adj_centers = _resolve_channel_export_geometry(project)
-    for i, (ch, lo, hi) in enumerate(aabbs):
-        if ch.driver.driver_type.value == "BCD":
-            reason = "step-up transformer" if ch.is_transformer else "BCD direct shell coupling"
-            lines.append(f"        # Channel: {ch.label} ({reason} — no sound bore)")
-            continue
+    ko_list = keepout_bodies(project)
+    all_bodies = [*aabbs, *[(kb, *_driver_aabb(kb)) for kb in ko_list]]
+    merged_groups_emitted: dict[str, tuple[np.ndarray, float]] = {}
+
+    for i, (ch, lo, hi) in enumerate(all_bodies):
         center = 0.5 * (lo + hi)
+        size = np.array([ch.driver.pkg_length_mm, ch.driver.pkg_width_mm, ch.driver.pkg_height_mm], dtype=float)
+        safe_lbl = ch.label.replace("'", "")
+        lines.append(
+            f"        _add_ref_box(root, '{safe_lbl}', {center[0]*0.1:.4f}, {center[1]*0.1:.4f}, {center[2]*0.1:.4f}, "
+            f"{size[0]*0.1:.4f}, {size[1]*0.1:.4f}, {size[2]*0.1:.4f})"
+        )
+        if ch.driver.driver_type.value == "BCD" or ch.is_transformer:
+            continue
         port_center, eff_r = ch_to_port_info.get(ch.id, (nozzle_exit, 0.75))
         ag = ch.placement.adjacent_group
         aim_pt = nozzle_exit + (center - adj_centers[ag]) if (ag and ag in adj_centers) else port_center
         sp_pt, sp_dir = _driver_spout_pose(ch, center, aim_pt)
-        other_boxes = [(b_lo, b_hi) for j, (_, b_lo, b_hi) in enumerate(aabbs) if j != i]
+        other_boxes = [(b_lo, b_hi) for j, (_, b_lo, b_hi) in enumerate(all_bodies) if j != i]
+        grp = ch.acoustic.merge_group
+        is_merged = bool(project.shared_nozzle.enabled) and bool(grp) and grp != "Direct"
+        end_pt = (
+            port_center - float(project.shared_nozzle.length_mm) * nozzle_dir
+            if is_merged
+            else port_center - 0.28 * nozzle_dir
+        )
+        if is_merged and grp not in merged_groups_emitted:
+            merged_groups_emitted[grp] = (port_center, float(project.shared_nozzle.inner_diameter_mm))
         bore_d = ch.acoustic.tubes[0].inner_diameter_mm if ch.acoustic.tubes else 1.5
         curve = route_flexible_bore_curve(
             sp_pt - 0.35 * sp_dir,
-            port_center - 0.28 * nozzle_dir,
+            end_pt,
             start_dir=sp_dir,
             end_dir=nozzle_dir,
             tube_r=eff_r,
             obstacle_boxes=other_boxes,
             n_pts=8,
         )
-        lines.append(f"        # Channel: {ch.label} (Ø{bore_d:.2f} mm)")
-        lines.append("        sk = sketches.add(xy)")
-        lines.append("        pts = adsk.core.ObjectCollection.create()")
-        for pt in curve:
-            lines.append(f"        pts.add(adsk.core.Point3D.create({pt[0]*0.1:.4f}, {pt[1]*0.1:.4f}, {pt[2]*0.1:.4f}))")
-        lines.append("        spline = sk.sketchCurves.sketchFittedSplines.add(pts)")
-        lines.append("        path = root.features.createPath(spline)")
-        lines.append("        pipes = root.features.pipeFeatures")
-        lines.append("        pipe_in = pipes.createInput(path, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)")
-        lines.append(f"        pipe_in.sectionSize = adsk.core.ValueInput.createByReal({bore_d*0.1:.4f})")
-        lines.append("        pipes.add(pipe_in)")
+        pts_literal = ", ".join(f"({pt[0]*0.1:.4f}, {pt[1]*0.1:.4f}, {pt[2]*0.1:.4f})" for pt in curve)
+        lines.append(f"        # Channel bore: {ch.label} (Ø{bore_d:.2f} mm)")
+        lines.append(f"        _add_bore_pipe(root, sketches, xy, [{pts_literal}], {bore_d*0.1:.4f}, cut_shell)")
+
+    for grp, (p_center, d_trunk) in merged_groups_emitted.items():
+        j_pt = p_center - float(project.shared_nozzle.length_mm) * nozzle_dir
+        t_end = p_center - 0.28 * nozzle_dir
+        pts_literal = (
+            f"({j_pt[0]*0.1:.4f}, {j_pt[1]*0.1:.4f}, {j_pt[2]*0.1:.4f}), "
+            f"({t_end[0]*0.1:.4f}, {t_end[1]*0.1:.4f}, {t_end[2]*0.1:.4f})"
+        )
+        lines.append(f"        # Shared Y-junction nozzle trunk: {grp} (Ø{d_trunk:.2f} mm)")
+        lines.append(f"        _add_bore_pipe(root, sketches, xy, [{pts_literal}], {d_trunk*0.1:.4f}, cut_shell)")
 
     lines.extend([
-        "        ui.messageBox('IEM Designer curved bores generated successfully.')",
+        "        mode_txt = 'boolean-cut from shell' if cut_shell else 'created as new bodies'",
+        "        ui.messageBox(f'IEM Designer geometry and bores ({mode_txt}) generated successfully.')",
         "    except Exception:",
         "        if ui:",
         "            ui.messageBox('Failed:\\n{}'.format(traceback.format_exc()))",

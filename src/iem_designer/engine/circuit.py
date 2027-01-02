@@ -145,11 +145,11 @@ def evaluate_channel_circuit(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate voltage transfer function H_elec(f) = V_driver / V_in and input impedance Z_ch(f).
 
-    Topology (series-then-shunt ladder with optional Zobel and Notch branches):
-        Vin --[ Z_series ]--+--[ Z_shunt ]-- GND
-                            +--[ Z_zobel ]-- GND   (Rz + 1/jwCz)
-                            +--[ Z_notch ]-- GND   (Rn + jwLn + 1/jwCn)
-                            +--[ Z_driver ]-- GND
+    Supports:
+      - Stage 1 series (Rs || Cb) + Cs + (Ls + DCR_Ls)
+      - Stage 1 shunt (Rp, Cp, Lp + DCR_Lp), Zobel (Rz + Cz), Notch (Rn + Ln + DCR_Ln + Cn)
+      - Optional Stage 2 ladder (Cs2, Ls2 + DCR_Ls2, Cp2, Lp2 + DCR_Lp2) for 3rd/4th-order networks
+      - Optional EST step-up transformer (primary DCR, leakage Lk, magnetizing Lm, turns ratio N)
     """
     freqs = np.asarray(freqs, dtype=float)
     driver_z = np.asarray(driver_z, dtype=np.complex128)
@@ -158,23 +158,59 @@ def evaluate_channel_circuit(
     if not xover.enabled:
         return np.ones_like(driver_z, dtype=np.complex128), driver_z.copy()
 
-    # Series branch impedance
-    z_series = np.full_like(driver_z, float(xover.series_r_ohm), dtype=np.complex128)
-    if xover.series_l_mh is not None and xover.series_l_mh > 0:
-        z_series = z_series + 1j * omega * (float(xover.series_l_mh) * 1e-3)
-    if xover.series_c_uf is not None and xover.series_c_uf > 0:
-        z_series = z_series + 1.0 / (1j * omega * (float(xover.series_c_uf) * 1e-6))
+    def _safe_inv(z: np.ndarray) -> np.ndarray:
+        return 1.0 / np.where(np.abs(z) > 1e-12, z, 1e-12 + 0j)
 
-    # Shunt branch admittance (in parallel with driver)
+    # Start at the driver terminals and fold backwards toward the input bus.
+    z_node = driver_z.copy()
+    h_total = np.ones_like(driver_z, dtype=np.complex128)
+
+    # Optional EST step-up transformer between crossover output and driver
+    tf = getattr(xover, "transformer", None)
+    if tf is not None and tf.enabled:
+        n_ratio = float(tf.turns_ratio)
+        z_sec_ref = z_node / (n_ratio * n_ratio)
+        z_mag = 1j * omega * (float(tf.magnetizing_l_mh) * 1e-3)
+        y_par = _safe_inv(z_sec_ref) + _safe_inv(z_mag)
+        z_par = _safe_inv(y_par)
+        z_pri_ser = float(tf.primary_dcr_ohm) + 1j * omega * (float(tf.leakage_l_mh) * 1e-3)
+        z_tf_in = z_pri_ser + z_par
+        # V_sec / V_pri_in = N * (z_par / z_tf_in)
+        h_tf = n_ratio * (z_par * _safe_inv(z_tf_in))
+        h_total = h_total * h_tf
+        z_node = z_tf_in
+
+    # Optional Stage-2 ladder (shunt across driver/tf, then series)
+    y_shunt2 = np.zeros_like(driver_z, dtype=np.complex128)
+    if xover.stage2_shunt_c_uf is not None and xover.stage2_shunt_c_uf > 0:
+        y_shunt2 = y_shunt2 + 1j * omega * (float(xover.stage2_shunt_c_uf) * 1e-6)
+    if xover.stage2_shunt_l_mh is not None and xover.stage2_shunt_l_mh > 0:
+        z_lp2 = float(xover.stage2_shunt_l_dcr_ohm) + 1j * omega * (float(xover.stage2_shunt_l_mh) * 1e-3)
+        y_shunt2 = y_shunt2 + _safe_inv(z_lp2)
+    if np.any(np.abs(y_shunt2) > 0.0):
+        z_node = _safe_inv(_safe_inv(z_node) + y_shunt2)
+
+    z_series2 = np.zeros_like(driver_z, dtype=np.complex128)
+    if xover.stage2_series_l_mh is not None and xover.stage2_series_l_mh > 0:
+        z_series2 = z_series2 + float(xover.stage2_series_l_dcr_ohm) + 1j * omega * (float(xover.stage2_series_l_mh) * 1e-3)
+    if xover.stage2_series_c_uf is not None and xover.stage2_series_c_uf > 0:
+        z_series2 = z_series2 + 1.0 / (1j * omega * (float(xover.stage2_series_c_uf) * 1e-6))
+    if np.any(np.abs(z_series2) > 0.0):
+        z_in2 = z_series2 + z_node
+        h_total = h_total * (z_node * _safe_inv(z_in2))
+        z_node = z_in2
+
+    # Stage-1 shunt branches (parallel with z_node)
     y_shunt = np.zeros_like(driver_z, dtype=np.complex128)
     if xover.shunt_r_ohm is not None and xover.shunt_r_ohm > 0:
         y_shunt = y_shunt + 1.0 / float(xover.shunt_r_ohm)
     if xover.shunt_c_uf is not None and xover.shunt_c_uf > 0:
         y_shunt = y_shunt + 1j * omega * (float(xover.shunt_c_uf) * 1e-6)
     if xover.shunt_l_mh is not None and xover.shunt_l_mh > 0:
-        y_shunt = y_shunt + 1.0 / (1j * omega * (float(xover.shunt_l_mh) * 1e-3))
+        z_lp = float(xover.shunt_l_dcr_ohm) + 1j * omega * (float(xover.shunt_l_mh) * 1e-3)
+        y_shunt = y_shunt + _safe_inv(z_lp)
 
-    # Optional Zobel branch: series Rz + Cz across driver
+    # Optional Zobel branch: series Rz + Cz
     if (
         xover.zobel_r_ohm is not None
         and xover.zobel_r_ohm > 0
@@ -182,29 +218,40 @@ def evaluate_channel_circuit(
         and xover.zobel_c_uf > 0
     ):
         z_zobel = float(xover.zobel_r_ohm) + 1.0 / (1j * omega * (float(xover.zobel_c_uf) * 1e-6))
-        y_shunt = y_shunt + 1.0 / np.where(np.abs(z_zobel) > 1e-12, z_zobel, 1e-12 + 0j)
+        y_shunt = y_shunt + _safe_inv(z_zobel)
 
-    # Optional Notch (series RLC trap) across driver
+    # Optional Notch (series RLC trap, including DCR_Ln)
     if (
         xover.notch_l_mh is not None
         and xover.notch_l_mh > 0
         and xover.notch_c_uf is not None
         and xover.notch_c_uf > 0
     ):
-        r_n = float(xover.notch_r_ohm or 0.0)
+        r_n = float(xover.notch_r_ohm or 0.0) + float(xover.notch_l_dcr_ohm)
         z_notch = (
             r_n
             + 1j * omega * (float(xover.notch_l_mh) * 1e-3)
             + 1.0 / (1j * omega * (float(xover.notch_c_uf) * 1e-6))
         )
-        y_shunt = y_shunt + 1.0 / np.where(np.abs(z_notch) > 1e-12, z_notch, 1e-12 + 0j)
+        y_shunt = y_shunt + _safe_inv(z_notch)
 
-    y_driver = 1.0 / np.where(np.abs(driver_z) > 1e-12, driver_z, 1e-12 + 0j)
-    z_load = 1.0 / np.where(np.abs(y_driver + y_shunt) > 1e-12, y_driver + y_shunt, 1e-12 + 0j)
+    z_load = _safe_inv(_safe_inv(z_node) + y_shunt)
+
+    # Stage-1 series branch: (Rs || Cb) + (Ls + DCR_Ls) + Cs
+    r_s = float(xover.series_r_ohm)
+    if r_s > 0.0 and xover.series_r_bypass_c_uf is not None and xover.series_r_bypass_c_uf > 0.0:
+        z_series = _safe_inv(1.0 / r_s + 1j * omega * (float(xover.series_r_bypass_c_uf) * 1e-6))
+    else:
+        z_series = np.full_like(driver_z, r_s, dtype=np.complex128)
+    if xover.series_l_mh is not None and xover.series_l_mh > 0:
+        z_series = z_series + float(xover.series_l_dcr_ohm) + 1j * omega * (float(xover.series_l_mh) * 1e-3)
+    if xover.series_c_uf is not None and xover.series_c_uf > 0:
+        z_series = z_series + 1.0 / (1j * omega * (float(xover.series_c_uf) * 1e-6))
 
     z_total = z_series + z_load
-    h_elec = z_load / np.where(np.abs(z_total) > 1e-12, z_total, 1e-12 + 0j)
-    return h_elec.astype(np.complex128), z_total.astype(np.complex128)
+    h_stage1 = z_load * _safe_inv(z_total)
+    h_total = h_total * h_stage1
+    return h_total.astype(np.complex128), z_total.astype(np.complex128)
 
 
 def cutoff_frequency_hz(r_ohm: float, c_uf: Optional[float] = None, l_mh: Optional[float] = None) -> Optional[float]:

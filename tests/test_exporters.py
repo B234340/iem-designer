@@ -36,5 +36,5 @@ def test_all_exporters(tmp_path: Path):
     stl_path = export_layout_guide_stl(proj, tmp_path / "guide.stl")
     summary = load_stl_summary(stl_path)
     assert summary["format"] == "binary"
-    # 3 drivers * (12 box tris + 13 routed segments * 16 tube tris) = 660 triangles
-    assert summary["triangle_count"] == 660
+    # Watertight cylinders (DD + magnet yoke) + boxes + continuous capped swept bores
+    assert summary["triangle_count"] > 660

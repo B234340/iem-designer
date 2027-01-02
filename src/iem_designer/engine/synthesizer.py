@@ -34,6 +34,7 @@ from .acoustics import (
     evaluate_dd_cavity_coupling,
     evaluate_vent_transfer,
     solve_merged_junction,
+    solve_parallel_canal_coupling,
 )
 from .circuit import driver_impedance, evaluate_channel_circuit
 from .io_measurements import load_fr_file
@@ -248,7 +249,7 @@ def _channel_cache_key(
         d.low_cutoff_hz,
         d.high_cutoff_hz,
         d.pkg_length_mm,
-        tuple(ch.crossover.__dict__.items()),
+        ch.crossover.model_dump_json(),
         tuple((t.length_mm, t.inner_diameter_mm) for t in ac.tubes),
         ac.damper_resistance_ohm,
         ac.damper_position_ratio,
@@ -370,14 +371,13 @@ def _compute_channel_response(
     h_path = evaluate_acoustic_path(
         freqs, ch.acoustic, coupler=coupler, env=env, driver_z_acoust_mks=z_src_acoust
     )
-    h_acoust = h_path * h_vent
     return _ChannelResponse(
         z_driver=z_d,
         z_ch_abs=np.abs(z_ch),
         y_ch=1.0 / np.where(np.abs(z_ch) > 1e-12, z_ch, 1e-12 + 0j),
         p_elec=h_elec * h_vent * p_base,
-        h_acoust=h_acoust,
-        acoustic_db=20.0 * np.log10(np.maximum(np.abs(h_acoust), 1e-12)),
+        h_acoust=h_path,
+        acoustic_db=20.0 * np.log10(np.maximum(np.abs(h_path * h_vent), 1e-12)),
         z_src_acoust=z_src_acoust,
         branch_abcd=build_branch_abcd(freqs, ch.acoustic, env=env) if merged else None,
     )
@@ -430,7 +430,7 @@ def simulate_project(
 
     # First pass: compute per-channel electrical responses and prepare Direct vs Y-merged paths
     y_total = np.zeros(n, dtype=np.complex128)
-    per_channel_direct: list[tuple[str, np.ndarray]] = []
+    per_channel_direct: list[tuple[str, np.ndarray, tuple, np.ndarray, float, float]] = []
     merge_groups: dict[str, list[tuple[str, tuple, np.ndarray, float]]] = {}
 
     freq_key = freqs.tobytes()
@@ -448,10 +448,16 @@ def simulate_project(
             # Copies keep callers from mutating the cached arrays
             channel_impedance_ohm[ch.id] = resp.z_ch_abs.copy()
             channel_acoustic_db[ch.id] = resp.acoustic_db.copy()
+        r_exit = max(float(ch.acoustic.tubes[-1].inner_diameter_mm) * 0.5e-3, 0.1e-3) if ch.acoustic.tubes else 0.0
         if merged:
-            merge_groups.setdefault(grp, []).append((ch.id, resp.branch_abcd, p_elec_scaled, resp.z_src_acoust))
+            merge_groups.setdefault(grp, []).append((ch.id, resp.branch_abcd, p_elec_scaled, resp.z_src_acoust, r_exit))
         else:
-            per_channel_direct.append((ch.id, p_elec_scaled * resp.h_acoust))
+            abcd_dir = (
+                build_branch_abcd(freqs, ch.acoustic, env=project.environment)
+                if len(active_channels) >= 2 and ch.acoustic.tubes
+                else None
+            )
+            per_channel_direct.append((ch.id, p_elec_scaled * resp.h_acoust, abcd_dir, p_elec_scaled, resp.z_src_acoust, r_exit))
 
     # Effective source impedance = amp Zout + cable parasitic R + j*w*L
     omega = 2.0 * np.pi * freqs
@@ -466,8 +472,25 @@ def simulate_project(
 
     p_total = np.zeros(n, dtype=np.complex128)
     channel_pressure_complex: dict[str, np.ndarray] = {}
-    for ch_id, p_ch_ideal in per_channel_direct:
-        p_ch = h_src * p_ch_ideal * v_drive
+    coupled_direct = [it for it in per_channel_direct if it[2] is not None]
+    if len(coupled_direct) >= 2:
+        c_pressures = solve_parallel_canal_coupling(
+            freqs,
+            [it[2] for it in coupled_direct],
+            [h_src * it[3] * v_drive for it in coupled_direct],
+            [it[4] for it in coupled_direct],
+            [it[5] for it in coupled_direct],
+            coupler=project.coupler,
+            env=project.environment,
+        )
+        coupled_map = {it[0]: p_c for it, p_c in zip(coupled_direct, c_pressures)}
+    else:
+        coupled_map = {}
+
+    for ch_id, p_ch_ideal, _abcd, _p_el, _z_s, _r_e in per_channel_direct:
+        p_ch = coupled_map.get(ch_id)
+        if p_ch is None:
+            p_ch = h_src * p_ch_ideal * v_drive
         p_total = p_total + p_ch
         channel_pressure_complex[ch_id] = p_ch
         if not residual_only:
@@ -482,6 +505,7 @@ def simulate_project(
             freqs, abcds, pressures, project.shared_nozzle,
             coupler=project.coupler, env=project.environment,
             driver_z_acoust_mks=[it[3] for it in items],
+            branch_exit_radii_m=[it[4] for it in items],
         )
         p_total = p_total + p_grp_total
         for ch_id, p_ch in zip(ids, contribs):

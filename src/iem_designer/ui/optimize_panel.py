@@ -555,6 +555,11 @@ class OptimizePanel(QWidget):
         self._worker.failed.connect(_on_fail)
         self._worker.start()
 
+    def shutdown_worker(self) -> None:
+        from .workers import shutdown_worker
+
+        shutdown_worker(self._worker, self._cancel_event, timeout_ms=3000)
+
     def _undo(self) -> None:
         if self._backup_project is None:
             return
@@ -572,8 +577,11 @@ class OptimizePanel(QWidget):
         )
         if not path:
             return
-        export_spice_netlist(self._project, path)
-        self.lbl_status.setText(f"SPICE 出力完了: {path}")
+        try:
+            export_spice_netlist(self._project, path)
+            self.lbl_status.setText(f"SPICE 出力完了: {path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "SPICE 出力失敗", f"SPICE ネットリストの出力に失敗しました:\n{exc}")
 
     def _export_bom(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -581,5 +589,8 @@ class OptimizePanel(QWidget):
         )
         if not path:
             return
-        export_bom_csv(self._project, path)
-        self.lbl_status.setText(f"BOM 出力完了: {path}")
+        try:
+            export_bom_csv(self._project, path)
+            self.lbl_status.setText(f"BOM 出力完了: {path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "BOM 出力失敗", f"BOM CSV の出力に失敗しました:\n{exc}")

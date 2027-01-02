@@ -23,7 +23,7 @@ from iem_designer.engine.layout import (
     pick_mesh_plane,
     route_flexible_bore_curve,
 )
-from iem_designer.models import DriverType, IEMProject, transformer_owner_id, with_transformers
+from iem_designer.models import DriverType, IEMProject, keepout_bodies, transformer_owner_id, with_transformers
 
 from .driver_meshes import (
     _draw_cylinder,
@@ -738,6 +738,40 @@ class Shell3DWidget(QOpenGLWidget):
         GL.glVertex3f(ox, oy + half, z_floor)
         GL.glEnd()
 
+    def _draw_gl_keepouts(self) -> None:
+        bodies = keepout_bodies(self._project)
+        if not bodies:
+            return
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        for kb in bodies:
+            hx = kb.driver.pkg_length_mm * 0.5
+            hy = kb.driver.pkg_width_mm * 0.5
+            hz = kb.driver.pkg_height_mm * 0.5
+            is_pcb = kb.id.endswith("pcb")
+            col = (0.16, 0.72, 0.42, 0.42) if is_pcb else (0.95, 0.65, 0.14, 0.42)
+            GL.glPushMatrix()
+            GL.glTranslatef(float(kb.placement.x_mm), float(kb.placement.y_mm), float(kb.placement.z_mm))
+            GL.glRotatef(float(kb.placement.yaw_deg), 0.0, 0.0, 1.0)
+            GL.glRotatef(float(kb.placement.rot_y_deg), 0.0, 1.0, 0.0)
+            GL.glRotatef(float(kb.placement.rot_x_deg), 1.0, 0.0, 0.0)
+            _set_material(col, spec=0.25, shiny=24.0)
+            GL.glBegin(GL.GL_QUADS)
+            for nx, ny, nz, verts in (
+                (0, 0, 1, ((-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz))),
+                (0, 0, -1, ((-hx, hy, -hz), (hx, hy, -hz), (hx, -hy, -hz), (-hx, -hy, -hz))),
+                (0, 1, 0, ((-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (-hx, hy, -hz))),
+                (0, -1, 0, ((-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz))),
+                (1, 0, 0, ((hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz))),
+                (-1, 0, 0, ((-hx, hy, hz), (-hx, hy, -hz), (-hx, -hy, -hz), (-hx, -hy, hz))),
+            ):
+                GL.glNormal3f(nx, ny, nz)
+                for vx, vy, vz in verts:
+                    GL.glVertex3f(vx, vy, vz)
+            GL.glEnd()
+            GL.glPopMatrix()
+        GL.glDisable(GL.GL_BLEND)
+
     def _draw_gl_drivers(self) -> None:
         GL.glEnable(GL.GL_LIGHTING)
         nozzle = np.asarray((self._project.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3], dtype=float)
@@ -1067,12 +1101,14 @@ class Shell3DWidget(QOpenGLWidget):
 
         if self.xray_mode:
             self._draw_gl_drivers()
+            self._draw_gl_keepouts()
             self._draw_gl_shell(is_light)
             self._draw_gl_transform_gizmo()
         else:
             # Solid mode: render real drivers, tubes, and machined nozzle exit with true depth testing!
             self._draw_gl_shell(is_light)
             self._draw_gl_drivers()
+            self._draw_gl_keepouts()
             if self.gizmo_enabled:
                 self._draw_gl_transform_gizmo()
         if self.plane_pick_mode and self._hovered_plane_preview is not None:

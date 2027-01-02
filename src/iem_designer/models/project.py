@@ -1,5 +1,7 @@
 """Top-level IEM project and driver channel models."""
 
+import json
+import os
 from pathlib import Path
 from typing import Optional, Union
 
@@ -8,7 +10,10 @@ from pydantic import BaseModel, Field
 from .acoustic import AcousticPath, CouplerSpec, EnvironmentSpec, SharedNozzleBore
 from .crossover import CrossoverNetwork
 from .driver import DriverSpec, DriverType
-from .shell import DriverPlacement, ShellTemplate
+from .shell import DriverPlacement, HardwareKeepOuts, KeepOutBoxSpec, ShellTemplate
+
+
+PROJECT_SCHEMA_VERSION = 2
 
 
 class CableSpec(BaseModel):
@@ -19,6 +24,72 @@ class CableSpec(BaseModel):
 
 
 _TRANSFORMER_SUFFIX = "::transformer"
+_KEEPOUT_PCB_ID = "::keepout_pcb"
+_KEEPOUT_SOCKET_ID = "::keepout_socket"
+
+
+def _make_keepout_body(body_id: str, spec: KeepOutBoxSpec) -> DriverChannel:
+    return DriverChannel(
+        id=body_id,
+        label=spec.label,
+        enabled=True,
+        driver=DriverSpec(
+            id=body_id.lstrip(":"),
+            name=spec.label,
+            driver_type=DriverType.BCD,
+            role="Keep-out",
+            pkg_length_mm=spec.length_mm,
+            pkg_width_mm=spec.width_mm,
+            pkg_height_mm=spec.height_mm,
+        ),
+        placement=DriverPlacement(
+            x_mm=spec.x_mm,
+            y_mm=spec.y_mm,
+            z_mm=spec.z_mm,
+            rot_x_deg=spec.rot_x_deg,
+            rot_y_deg=spec.rot_y_deg,
+            yaw_deg=spec.yaw_deg,
+        ),
+    )
+
+
+def keepout_bodies(project: "IEMProject") -> list["DriverChannel"]:
+    """Enabled internal hardware keep-outs (PCB / detachable socket) as rigid 3D bodies."""
+    ko = getattr(project, "hardware_keepouts", None)
+    if ko is None:
+        return []
+    out: list[DriverChannel] = []
+    if ko.pcb.enabled:
+        out.append(_make_keepout_body(_KEEPOUT_PCB_ID, ko.pcb))
+    if ko.socket.enabled:
+        out.append(_make_keepout_body(_KEEPOUT_SOCKET_ID, ko.socket))
+    return out
+
+
+def _to_relative_posix(path_str: Optional[str], base_dir: Path) -> Optional[str]:
+    if not path_str:
+        return path_str
+    p = Path(path_str)
+    if not p.is_absolute():
+        return path_str
+    try:
+        resolved = p.resolve()
+        base_resolved = base_dir.resolve()
+        if resolved.is_relative_to(base_resolved):
+            return resolved.relative_to(base_resolved).as_posix()
+        return path_str
+    except ValueError:
+        return path_str
+
+
+def _resolve_from_base(path_str: Optional[str], base_dir: Path) -> Optional[str]:
+    if not path_str:
+        return path_str
+    p = Path(path_str)
+    if p.is_absolute():
+        return path_str
+    candidate = (base_dir / p).resolve()
+    return str(candidate)
 
 
 def with_transformers(channels: list["DriverChannel"]) -> list["DriverChannel"]:
@@ -87,11 +158,15 @@ class DriverChannel(BaseModel):
 class IEMProject(BaseModel):
     """Complete serializable IEM design project."""
 
+    schema_version: int = Field(default=PROJECT_SCHEMA_VERSION, ge=1, description="Project JSON schema version")
     name: str = Field(default="Untitled IEM", description="Project name")
     source_impedance_ohm: float = Field(default=1.0, ge=0.0, description="Amplifier output impedance Zout [Ohm]")
     target_curve_name: str = Field(default="Harman IE 2019v2", description="Reference target curve name")
     channels: list[DriverChannel] = Field(default_factory=list, description="Driver channels")
     shell: ShellTemplate = Field(default_factory=ShellTemplate, description="Reference 3D shell template")
+    hardware_keepouts: HardwareKeepOuts = Field(
+        default_factory=HardwareKeepOuts, description="3D keep-out envelopes for crossover PCB and connector socket"
+    )
     shared_nozzle: SharedNozzleBore = Field(
         default_factory=SharedNozzleBore, description="Shared exit nozzle for Y-merged channels"
     )
@@ -101,14 +176,32 @@ class IEMProject(BaseModel):
     drive_voltage_vrms: float = Field(default=1.0, gt=0.0, description="Input signal voltage [Vrms]")
 
     def save_json(self, path: Union[str, Path]) -> Path:
-        """Save project as UTF-8 formatted JSON."""
+        """Save project as UTF-8 formatted JSON with portable relative asset paths."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        out = self.model_copy(deep=True)
+        out.schema_version = PROJECT_SCHEMA_VERSION
+        base_dir = target.parent
+        out.shell.source_path = _to_relative_posix(out.shell.source_path, base_dir)
+        for ch in out.channels:
+            ch.driver.custom_fr_path = _to_relative_posix(ch.driver.custom_fr_path, base_dir)
+            ch.driver.custom_z_path = _to_relative_posix(ch.driver.custom_z_path, base_dir)
+        target.write_text(out.model_dump_json(indent=2), encoding="utf-8")
         return target
 
     @classmethod
     def load_json(cls, path: Union[str, Path]) -> "IEMProject":
-        """Load project from UTF-8 JSON file."""
+        """Load project from UTF-8 JSON file, migrating legacy schemas and resolving relative paths."""
         target = Path(path)
-        return cls.model_validate_json(target.read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            ver = int(raw.get("schema_version", 1) or 1)
+            if ver < PROJECT_SCHEMA_VERSION:
+                raw["schema_version"] = PROJECT_SCHEMA_VERSION
+        proj = cls.model_validate(raw)
+        base_dir = target.parent
+        proj.shell.source_path = _resolve_from_base(proj.shell.source_path, base_dir)
+        for ch in proj.channels:
+            ch.driver.custom_fr_path = _resolve_from_base(ch.driver.custom_fr_path, base_dir)
+            ch.driver.custom_z_path = _resolve_from_base(ch.driver.custom_z_path, base_dir)
+        return proj

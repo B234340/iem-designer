@@ -8,11 +8,12 @@ Default startup view mirrors Fusion:
 """
 
 from pathlib import Path
+import time
 from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -56,8 +57,10 @@ from .plot_panel import PlotPanel
 from .shell_3d_widget import Shell3DWidget
 from .shell_panel import ShellPanel
 from .transform_panel import TransformOverlayWidget
+from .workers import FunctionWorker, shutdown_worker
 
 _MAX_HISTORY = 25
+_AUTO_UNDO_COALESCE_S = 0.4
 
 
 class _Document:
@@ -78,6 +81,11 @@ class MainWindow(QMainWindow):
         self._undo_stack: list[tuple[IEMProject, _Document]] = []
         self._redo_stack: list[tuple[IEMProject, _Document]] = []
         self._theme: str = "dark"
+        self._saved_json: str = self.project.model_dump_json()
+        self._dirty: bool = False
+        self._last_committed_snapshot: tuple[IEMProject, _Document] = self._snapshot()
+        self._last_auto_undo_ts: float = 0.0
+        self._pack_worker: Optional[FunctionWorker] = None
 
         self.setAcceptDrops(True)
         self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
@@ -544,35 +552,52 @@ class MainWindow(QMainWindow):
             self.act_tb_move.setChecked(True)
 
     def _run_auto_pack(self) -> None:
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            ok, packed, msg = auto_pack_drivers_checked(self.project, self.shell_panel._shell_summary)
-        finally:
-            QApplication.restoreOverrideCursor()
-        if not ok:
-            self.statusBar().showMessage(msg)
-            QMessageBox.warning(self, "自動配置を中止しました", msg)
+        if self._pack_worker is not None and self._pack_worker.isRunning():
+            self.statusBar().showMessage("自動配置を実行中です...")
             return
-        self._push_undo()
-        if self.transform_hud.chk_auto_sync_bore.isChecked():
-            audit = audit_driver_layout(packed, self.shell_panel._shell_summary)
-            if audit.shared_nozzle_length_mm is not None:
-                packed.shared_nozzle.length_mm = round(float(audit.shared_nozzle_length_mm), 2)
-            for ch in packed.channels:
-                new_len = audit.channel_bore_lengths_mm.get(ch.id)
-                if ch.enabled and new_len is not None and ch.acoustic.tubes:
-                    total_old = sum(float(t.length_mm) for t in ch.acoustic.tubes)
-                    if total_old > 1e-3 and len(ch.acoustic.tubes) > 1:
-                        scale = float(new_len) / total_old
-                        for t in ch.acoustic.tubes:
-                            t.length_mm = round(max(float(t.length_mm) * scale, 0.5), 2)
-                    else:
-                        ch.acoustic.tubes[0].length_mm = round(max(float(new_len), 0.5), 2)
-        self._apply_project_no_history(packed)
-        final_audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
-        n_col = len(final_audit.collisions)
-        n_oob = len(final_audit.out_of_bounds)
-        self.statusBar().showMessage(f"自動配置完了: 干渉 {n_col} 件 / 外壁超過 {n_oob} 件")
+        self.statusBar().showMessage("自動配置を計算中...")
+        snap = self.project.model_copy(deep=True)
+        summary = self.shell_panel._shell_summary
+        sync_bore = self.transform_hud.chk_auto_sync_bore.isChecked()
+
+        def _work():
+            return auto_pack_drivers_checked(snap, summary)
+
+        def _on_done(result) -> None:
+            ok, packed, msg = result
+            if not ok:
+                self.statusBar().showMessage(msg)
+                QMessageBox.warning(self, "自動配置を中止しました", msg)
+                return
+            self._push_undo()
+            if sync_bore:
+                audit = audit_driver_layout(packed, self.shell_panel._shell_summary)
+                if audit.shared_nozzle_length_mm is not None:
+                    packed.shared_nozzle.length_mm = round(float(audit.shared_nozzle_length_mm), 2)
+                for ch in packed.channels:
+                    new_len = audit.channel_bore_lengths_mm.get(ch.id)
+                    if ch.enabled and new_len is not None and ch.acoustic.tubes:
+                        total_old = sum(float(t.length_mm) for t in ch.acoustic.tubes)
+                        if total_old > 1e-3 and len(ch.acoustic.tubes) > 1:
+                            scale = float(new_len) / total_old
+                            for t in ch.acoustic.tubes:
+                                t.length_mm = round(max(float(t.length_mm) * scale, 0.5), 2)
+                        else:
+                            ch.acoustic.tubes[0].length_mm = round(max(float(new_len), 0.5), 2)
+            self._apply_project_no_history(packed)
+            final_audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+            n_col = len(final_audit.collisions)
+            n_oob = len(final_audit.out_of_bounds)
+            self.statusBar().showMessage(f"自動配置完了: 干渉 {n_col} 件 / 外壁超過 {n_oob} 件")
+
+        def _on_fail(err: str) -> None:
+            self.statusBar().showMessage(f"自動配置エラー: {err}")
+            QMessageBox.warning(self, "自動配置エラー", err)
+
+        self._pack_worker = FunctionWorker(_work, self)
+        self._pack_worker.finished_ok.connect(_on_done)
+        self._pack_worker.failed.connect(_on_fail)
+        self._pack_worker.start()
 
     def _share_way_for_ids(self, ch_ids: list[str]) -> None:
         if len(ch_ids) < 2:
@@ -780,24 +805,78 @@ class MainWindow(QMainWindow):
         """Switch to another project; undo returns to the previous one and to its own file."""
         self._push_undo()
         self._document = _Document(path)
+        self._saved_json = project.model_dump_json()
+        self._dirty = False
         self._apply_project_no_history(project)
+        self._last_committed_snapshot = self._snapshot()
         self._refresh_title()
 
     def _restore_snapshot(self, snapshot: tuple[IEMProject, _Document]) -> None:
         project, self._document = snapshot
         self._apply_project_no_history(project)
+        self._last_committed_snapshot = self._snapshot()
+        self._dirty = self.project.model_dump_json() != self._saved_json
         self._refresh_title()
 
     def _refresh_title(self) -> None:
-        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+        mark = " *" if self._dirty else ""
+        fname = f" [{self._current_file.name}]" if self._current_file is not None else ""
+        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}{fname}{mark}")
+
+    def _record_auto_undo_if_needed(self) -> None:
+        """Push previous committed snapshot into undo stack for in-place widget edits (coalesced)."""
+        now = time.monotonic()
+        cur_json = self.project.model_dump_json()
+        prev_json = self._last_committed_snapshot[0].model_dump_json()
+        if cur_json != prev_json:
+            if (now - self._last_auto_undo_ts) >= _AUTO_UNDO_COALESCE_S:
+                self._undo_stack.append(self._last_committed_snapshot)
+                if len(self._undo_stack) > _MAX_HISTORY:
+                    self._undo_stack.pop(0)
+                self._redo_stack.clear()
+                self.act_tb_undo.setEnabled(True)
+                self.act_tb_redo.setEnabled(False)
+            self._last_auto_undo_ts = now
+            self._last_committed_snapshot = self._snapshot()
+        self._dirty = cur_json != self._saved_json
+        self._refresh_title()
 
     def _push_undo(self) -> None:
         self._undo_stack.append(self._snapshot())
         if len(self._undo_stack) > _MAX_HISTORY:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
+        self._last_auto_undo_ts = 0.0
         self.act_tb_undo.setEnabled(True)
         self.act_tb_redo.setEnabled(False)
+
+    def _shutdown_all_workers(self) -> None:
+        shutdown_worker(self._pack_worker, timeout_ms=3000)
+        for panel in (self.optimize_panel, self.shell_panel, self.measurement_panel):
+            fn = getattr(panel, "shutdown_worker", None)
+            if callable(fn):
+                fn()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._dirty:
+            reply = QMessageBox.question(
+                self,
+                "未保存の変更",
+                f"プロジェクト「{self.project.name}」に未保存の変更があります。保存しますか？",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            if reply == QMessageBox.StandardButton.Save:
+                if not self._save_project():
+                    event.ignore()
+                    return
+        self._shutdown_all_workers()
+        super().closeEvent(event)
 
     def undo_project(self) -> None:
         if not self._undo_stack:
@@ -928,7 +1007,11 @@ class MainWindow(QMainWindow):
         name_lower = p.name.lower()
 
         if name_lower.endswith(".iem.json") or suffix == ".json":
-            proj = IEMProject.load_json(p)
+            try:
+                proj = IEMProject.load_json(p)
+            except Exception as exc:
+                QMessageBox.warning(self, "読込失敗", f"プロジェクトを読み込めませんでした:\n{exc}")
+                return "error"
             self._open_document(proj, p)
             return "project"
 
@@ -952,6 +1035,7 @@ class MainWindow(QMainWindow):
         return "ignored"
 
     def _on_project_mutated(self) -> None:
+        self._record_auto_undo_if_needed()
         self.browser_tree.refresh()
         self.transform_hud.set_project(self.project)
         self.optimize_panel.refresh_schematic()
@@ -963,6 +1047,9 @@ class MainWindow(QMainWindow):
     def _on_project_replaced(self, new_project: IEMProject) -> None:
         self._push_undo()
         self._apply_project_no_history(new_project)
+        self._last_committed_snapshot = self._snapshot()
+        self._dirty = self.project.model_dump_json() != self._saved_json
+        self._refresh_title()
 
     def _apply_project_no_history(self, new_project: IEMProject) -> None:
         self.project = new_project
@@ -976,6 +1063,7 @@ class MainWindow(QMainWindow):
         self.recalculate()
 
     def _on_nozzle_applied(self) -> None:
+        self._record_auto_undo_if_needed()
         self.driver_editor.set_project(self.project)
         self.browser_tree.refresh()
         self._sync_main_3d()
@@ -1052,37 +1140,67 @@ class MainWindow(QMainWindow):
             return
         self._open_document(proj, Path(path))
 
-    def _save_project(self) -> None:
+    def _save_project(self) -> bool:
         if self._current_file is None:
-            self._save_project_as()
-            return
-        self.project.save_json(self._current_file)
+            return self._save_project_as()
+        try:
+            self.project.save_json(self._current_file)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失敗", f"プロジェクトを保存できませんでした:\n{exc}")
+            return False
+        self._saved_json = self.project.model_dump_json()
+        self._dirty = False
+        self._refresh_title()
         self.statusBar().showMessage(f"Saved: {self._current_file}", 3000)
+        return True
 
-    def _save_project_as(self) -> None:
+    def _save_project_as(self) -> bool:
         path, _ = QFileDialog.getSaveFileName(
             self, "Save IEM Project", f"{self.project.name}.iem.json", "IEM Project (*.iem.json *.json);;All Files (*.*)"
         )
         if not path:
-            return
-        self.project.save_json(path)
+            return False
+        try:
+            self.project.save_json(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失敗", f"プロジェクトを保存できませんでした:\n{exc}")
+            return False
         self._document.path = Path(path)
+        self._saved_json = self.project.model_dump_json()
+        self._dirty = False
+        self._refresh_title()
         self.statusBar().showMessage(f"Saved: {self._current_file}", 3000)
+        return True
 
     def _quick_export_spice(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export SPICE Netlist", f"{self.project.name}.cir", "SPICE (*.cir)")
-        if path:
+        if not path:
+            return
+        try:
             export_spice_netlist(self.project, path)
+            self.statusBar().showMessage(f"SPICE 出力完了: {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "SPICE 出力失敗", f"SPICE ネットリストの出力に失敗しました:\n{exc}")
 
     def _quick_export_bom(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export BOM CSV", f"{self.project.name}_BOM.csv", "CSV (*.csv)")
-        if path:
+        if not path:
+            return
+        try:
             export_bom_csv(self.project, path)
+            self.statusBar().showMessage(f"BOM 出力完了: {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "BOM 出力失敗", f"BOM CSV の出力に失敗しました:\n{exc}")
 
     def _quick_export_fr(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export Simulated FR/Z", f"{self.project.name}.txt", "Text (*.txt)")
-        if path:
+        if not path:
+            return
+        try:
             export_simulation_fr_txt(simulate_project(self.project), path)
+            self.statusBar().showMessage(f"FR/Z 出力完了: {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "FR/Z 出力失敗", f"FR/Z テキストの出力に失敗しました:\n{exc}")
 
     def _quick_export_report(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -1090,17 +1208,21 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        sim = simulate_project(self.project)
-        audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
-        export_design_report_html(
-            project=self.project,
-            sim_result=sim,
-            output_path=path,
-            target_name=self.measurement_panel.target_curve_name(),
-            target_offset_db=self.measurement_panel.target_offset_db(),
-            tolerance_res=self.measurement_panel.latest_tolerance(),
-            layout_audit=audit,
-        )
+        try:
+            sim = simulate_project(self.project)
+            audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
+            export_design_report_html(
+                project=self.project,
+                sim_result=sim,
+                output_path=path,
+                target_name=self.measurement_panel.target_curve_name(),
+                target_offset_db=self.measurement_panel.target_offset_db(),
+                tolerance_res=self.measurement_panel.latest_tolerance(),
+                layout_audit=audit,
+            )
+            self.statusBar().showMessage(f"HTML レポート出力完了: {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "レポート出力失敗", f"HTML レポートの出力に失敗しました:\n{exc}")
 
     def _show_about(self) -> None:
         QMessageBox.information(

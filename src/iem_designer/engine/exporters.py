@@ -99,38 +99,105 @@ def export_spice_netlist(project: IEMProject, output_path: Union[str, Path]) -> 
         series_parts: list[tuple[str, str]] = []
         if xo.enabled:
             if xo.series_r_ohm > 0:
-                series_parts.append((f"Rs_{tag}", f"{xo.series_r_ohm:.6g}"))
+                if xo.series_r_bypass_c_uf is not None and xo.series_r_bypass_c_uf > 0:
+                    series_parts.append(("__RS_BYP__", f"{xo.series_r_ohm:.6g}|{xo.series_r_bypass_c_uf:.6g}u"))
+                else:
+                    series_parts.append((f"Rs_{tag}", f"{xo.series_r_ohm:.6g}"))
             if xo.series_l_mh is not None and xo.series_l_mh > 0:
+                if xo.series_l_dcr_ohm > 0:
+                    series_parts.append((f"Rls_{tag}", f"{xo.series_l_dcr_ohm:.6g}"))
                 series_parts.append((f"Ls_{tag}", f"{xo.series_l_mh:.6g}m"))
             if xo.series_c_uf is not None and xo.series_c_uf > 0:
                 series_parts.append((f"Cs_{tag}", f"{xo.series_c_uf:.6g}u"))
 
+        node_stage1 = f"n_{tag}_st1" if (xo.enabled and (xo.stage2_series_c_uf or xo.stage2_series_l_mh or xo.stage2_shunt_c_uf or xo.stage2_shunt_l_mh or xo.transformer.enabled)) else node_drv
         if not series_parts:
-            lines.append(f"Rwire_{tag} {node_cur} {node_drv} 1e-6")
+            lines.append(f"Rwire_{tag} {node_cur} {node_stage1} 1e-6")
         else:
             for p_i, (name, val) in enumerate(series_parts):
-                next_node = node_drv if p_i == len(series_parts) - 1 else f"n_{tag}_s{p_i + 1}"
-                lines.append(f"{name} {node_cur} {next_node} {val}")
+                next_node = node_stage1 if p_i == len(series_parts) - 1 else f"n_{tag}_s{p_i + 1}"
+                if name == "__RS_BYP__":
+                    r_v, c_v = val.split("|", 1)
+                    lines.append(f"Rs_{tag} {node_cur} {next_node} {r_v}")
+                    lines.append(f"Cb_{tag} {node_cur} {next_node} {c_v}")
+                else:
+                    lines.append(f"{name} {node_cur} {next_node} {val}")
                 node_cur = next_node
 
-        # Shunt elements across driver
+        # Shunt elements at stage-1 node
         if xo.enabled:
             if xo.shunt_r_ohm is not None and xo.shunt_r_ohm > 0:
-                lines.append(f"Rp_{tag} {node_drv} 0 {xo.shunt_r_ohm:.6g}")
+                lines.append(f"Rp_{tag} {node_stage1} 0 {xo.shunt_r_ohm:.6g}")
             if xo.shunt_c_uf is not None and xo.shunt_c_uf > 0:
-                lines.append(f"Cp_{tag} {node_drv} 0 {xo.shunt_c_uf:.6g}u")
+                lines.append(f"Cp_{tag} {node_stage1} 0 {xo.shunt_c_uf:.6g}u")
             if xo.shunt_l_mh is not None and xo.shunt_l_mh > 0:
-                lines.append(f"Lp_{tag} {node_drv} 0 {xo.shunt_l_mh:.6g}m")
+                if xo.shunt_l_dcr_ohm > 0:
+                    lines.append(f"Rlp_{tag} {node_stage1} n_{tag}_lp {xo.shunt_l_dcr_ohm:.6g}")
+                    lines.append(f"Lp_{tag} n_{tag}_lp 0 {xo.shunt_l_mh:.6g}m")
+                else:
+                    lines.append(f"Lp_{tag} {node_stage1} 0 {xo.shunt_l_mh:.6g}m")
             if xo.zobel_r_ohm and xo.zobel_c_uf:
-                lines.append(f"Rz_{tag} {node_drv} n_{tag}_z {xo.zobel_r_ohm:.6g}")
+                lines.append(f"Rz_{tag} {node_stage1} n_{tag}_z {xo.zobel_r_ohm:.6g}")
                 lines.append(f"Cz_{tag} n_{tag}_z 0 {xo.zobel_c_uf:.6g}u")
             if xo.notch_l_mh and xo.notch_c_uf:
-                r_n = xo.notch_r_ohm if xo.notch_r_ohm and xo.notch_r_ohm > 0 else 1e-3
-                lines.append(f"Rn_{tag} {node_drv} n_{tag}_n1 {r_n:.6g}")
+                r_n = (xo.notch_r_ohm if xo.notch_r_ohm and xo.notch_r_ohm > 0 else 0.0) + float(xo.notch_l_dcr_ohm)
+                r_n = r_n if r_n > 0 else 1e-3
+                lines.append(f"Rn_{tag} {node_stage1} n_{tag}_n1 {r_n:.6g}")
                 lines.append(f"Ln_{tag} n_{tag}_n1 n_{tag}_n2 {xo.notch_l_mh:.6g}m")
                 lines.append(f"Cn_{tag} n_{tag}_n2 0 {xo.notch_c_uf:.6g}u")
 
-        lines.extend(_spice_driver_lines(project, ch, tag, node_drv))
+            # Optional Stage-2 ladder
+            node_after_st2 = f"n_{tag}_tf_in" if xo.transformer.enabled else node_drv
+            st2_cur = node_stage1
+            st2_parts: list[tuple[str, str]] = []
+            if xo.stage2_series_l_mh is not None and xo.stage2_series_l_mh > 0:
+                if xo.stage2_series_l_dcr_ohm > 0:
+                    st2_parts.append((f"Rls2_{tag}", f"{xo.stage2_series_l_dcr_ohm:.6g}"))
+                st2_parts.append((f"Ls2_{tag}", f"{xo.stage2_series_l_mh:.6g}m"))
+            if xo.stage2_series_c_uf is not None and xo.stage2_series_c_uf > 0:
+                st2_parts.append((f"Cs2_{tag}", f"{xo.stage2_series_c_uf:.6g}u"))
+            if st2_parts:
+                for p_i, (name, val) in enumerate(st2_parts):
+                    next_n = node_after_st2 if p_i == len(st2_parts) - 1 else f"n_{tag}_st2_{p_i + 1}"
+                    lines.append(f"{name} {st2_cur} {next_n} {val}")
+                    st2_cur = next_n
+            elif node_stage1 != node_after_st2:
+                lines.append(f"Rst2w_{tag} {node_stage1} {node_after_st2} 1e-6")
+            if xo.stage2_shunt_c_uf is not None and xo.stage2_shunt_c_uf > 0:
+                lines.append(f"Cp2_{tag} {node_after_st2} 0 {xo.stage2_shunt_c_uf:.6g}u")
+            if xo.stage2_shunt_l_mh is not None and xo.stage2_shunt_l_mh > 0:
+                if xo.stage2_shunt_l_dcr_ohm > 0:
+                    lines.append(f"Rlp2_{tag} {node_after_st2} n_{tag}_lp2 {xo.stage2_shunt_l_dcr_ohm:.6g}")
+                    lines.append(f"Lp2_{tag} n_{tag}_lp2 0 {xo.stage2_shunt_l_mh:.6g}m")
+                else:
+                    lines.append(f"Lp2_{tag} {node_after_st2} 0 {xo.stage2_shunt_l_mh:.6g}m")
+
+            # Optional EST step-up transformer (ideal coupled inductors + DCR + leakage)
+            if xo.transformer.enabled:
+                tf = xo.transformer
+                n_ratio = float(tf.turns_ratio)
+                l_sec_mh = float(tf.magnetizing_l_mh) * (n_ratio * n_ratio)
+                lines.append(f"* Step-up transformer N={n_ratio:.3g} (max {tf.max_input_vrms:.2f} Vrms)")
+                if tf.primary_dcr_ohm > 0:
+                    lines.append(f"Rtfp_{tag} {node_after_st2} n_{tag}_tf1 {tf.primary_dcr_ohm:.6g}")
+                    tf_pri = f"n_{tag}_tf1"
+                else:
+                    tf_pri = node_after_st2
+                if tf.leakage_l_mh > 0:
+                    lines.append(f"Ltfk_{tag} {tf_pri} n_{tag}_tf2 {tf.leakage_l_mh:.6g}m")
+                    tf_mag = f"n_{tag}_tf2"
+                else:
+                    tf_mag = tf_pri
+                lines.append(f"Ltf_pri_{tag} {tf_mag} 0 {tf.magnetizing_l_mh:.6g}m")
+                lines.append(f"Ltf_sec_{tag} {node_drv} 0 {l_sec_mh:.6g}m")
+                lines.append(f"Ktf_{tag} Ltf_pri_{tag} Ltf_sec_{tag} 0.9995")
+
+        if ch.invert_polarity:
+            drv_in_node = f"n_{tag}_pol"
+            lines.append(f"Epol_{tag} {drv_in_node} 0 0 {node_drv} 1.0")
+            lines.extend(_spice_driver_lines(project, ch, tag, drv_in_node))
+        else:
+            lines.extend(_spice_driver_lines(project, ch, tag, node_drv))
         lines.append("")
 
     lines.append(".ac dec 100 20 20k")
@@ -167,24 +234,47 @@ def export_bom_csv(project: IEMProject, output_path: Union[str, Path]) -> Path:
         if xo.enabled:
             if xo.series_r_ohm > 0:
                 rows.append((ch.label, "Resistor (Rs)", f"{xo.series_r_ohm:.3g} Ohm", "1", "Series"))
+            if xo.series_r_bypass_c_uf:
+                rows.append((ch.label, "Bypass Cap (Cb)", f"{xo.series_r_bypass_c_uf:.3g} uF", "1", "Parallel w/ Rs"))
             if xo.series_c_uf:
                 rows.append((ch.label, "Capacitor (Cs)", f"{xo.series_c_uf:.3g} uF", "1", "Series"))
             if xo.series_l_mh:
-                rows.append((ch.label, "Inductor (Ls)", f"{xo.series_l_mh:.3g} mH", "1", "Series"))
+                dcr_n = f"Series (DCR={xo.series_l_dcr_ohm:.2g}Ω)" if xo.series_l_dcr_ohm > 0 else "Series"
+                rows.append((ch.label, "Inductor (Ls)", f"{xo.series_l_mh:.3g} mH", "1", dcr_n))
             if xo.shunt_r_ohm:
                 rows.append((ch.label, "Resistor (Rp)", f"{xo.shunt_r_ohm:.3g} Ohm", "1", "Shunt"))
             if xo.shunt_c_uf:
                 rows.append((ch.label, "Capacitor (Cp)", f"{xo.shunt_c_uf:.3g} uF", "1", "Shunt"))
             if xo.shunt_l_mh:
-                rows.append((ch.label, "Inductor (Lp)", f"{xo.shunt_l_mh:.3g} mH", "1", "Shunt"))
+                dcr_n = f"Shunt (DCR={xo.shunt_l_dcr_ohm:.2g}Ω)" if xo.shunt_l_dcr_ohm > 0 else "Shunt"
+                rows.append((ch.label, "Inductor (Lp)", f"{xo.shunt_l_mh:.3g} mH", "1", dcr_n))
+            if xo.stage2_series_c_uf:
+                rows.append((ch.label, "Capacitor (Cs2)", f"{xo.stage2_series_c_uf:.3g} uF", "1", "Stage-2 Series"))
+            if xo.stage2_series_l_mh:
+                dcr_n = f"Stage-2 Series (DCR={xo.stage2_series_l_dcr_ohm:.2g}Ω)" if xo.stage2_series_l_dcr_ohm > 0 else "Stage-2 Series"
+                rows.append((ch.label, "Inductor (Ls2)", f"{xo.stage2_series_l_mh:.3g} mH", "1", dcr_n))
+            if xo.stage2_shunt_c_uf:
+                rows.append((ch.label, "Capacitor (Cp2)", f"{xo.stage2_shunt_c_uf:.3g} uF", "1", "Stage-2 Shunt"))
+            if xo.stage2_shunt_l_mh:
+                dcr_n = f"Stage-2 Shunt (DCR={xo.stage2_shunt_l_dcr_ohm:.2g}Ω)" if xo.stage2_shunt_l_dcr_ohm > 0 else "Stage-2 Shunt"
+                rows.append((ch.label, "Inductor (Lp2)", f"{xo.stage2_shunt_l_mh:.3g} mH", "1", dcr_n))
             if xo.zobel_r_ohm and xo.zobel_c_uf:
                 rows.append((ch.label, "Zobel R (Rz)", f"{xo.zobel_r_ohm:.3g} Ohm", "1", "Zobel"))
                 rows.append((ch.label, "Zobel C (Cz)", f"{xo.zobel_c_uf:.3g} uF", "1", "Zobel"))
             if xo.notch_l_mh and xo.notch_c_uf:
                 if xo.notch_r_ohm:
                     rows.append((ch.label, "Notch R (Rn)", f"{xo.notch_r_ohm:.3g} Ohm", "1", "Notch"))
-                rows.append((ch.label, "Notch L (Ln)", f"{xo.notch_l_mh:.3g} mH", "1", "Notch"))
+                dcr_n = f"Notch (DCR={xo.notch_l_dcr_ohm:.2g}Ω)" if xo.notch_l_dcr_ohm > 0 else "Notch"
+                rows.append((ch.label, "Notch L (Ln)", f"{xo.notch_l_mh:.3g} mH", "1", dcr_n))
                 rows.append((ch.label, "Notch C (Cn)", f"{xo.notch_c_uf:.3g} uF", "1", "Notch"))
+            if xo.transformer.enabled:
+                rows.append((
+                    ch.label,
+                    "EST Transformer (Elec)",
+                    f"N=1:{xo.transformer.turns_ratio:.3g}, Lm={xo.transformer.magnetizing_l_mh:.2g}mH, Lk={xo.transformer.leakage_l_mh:.2g}mH",
+                    "1",
+                    f"DCR={xo.transformer.primary_dcr_ohm:.2g}Ω; Max={xo.transformer.max_input_vrms:.2f}Vrms",
+                ))
 
         if ch.acoustic.damper_resistance_ohm > 0:
             rows.append((

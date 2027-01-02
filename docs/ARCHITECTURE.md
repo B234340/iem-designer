@@ -5,7 +5,7 @@
 ```text
 iem-designer/
 ├─ assets/
-│  ├─ drivers/          # 42種ドライバの内蔵 FR / Z テーブル
+│  ├─ drivers/          # 88種ドライバの内蔵 FR / Z テーブル
 │  └─ templates/        # 起動時テンプレートシェル (IEM.step)
 ├─ docs/                # ユーザーガイド・アーキテクチャ文書
 ├─ native/

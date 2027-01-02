@@ -53,6 +53,7 @@ from iem_designer.engine.synthesizer import SimulationResult
 from iem_designer.models import IEMProject
 
 from .collapsible import CollapsibleSection, make_guide_banner
+from .workers import FunctionWorker, shutdown_worker
 
 
 class MeasurementPanel(QWidget):
@@ -73,6 +74,7 @@ class MeasurementPanel(QWidget):
         self._latest_sim: Optional[SimulationResult] = None
         self._latest_target_db: Optional[np.ndarray] = None
         self._latest_tolerance: Optional[ToleranceResult] = None
+        self._active_workers: list[FunctionWorker] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -498,13 +500,35 @@ class MeasurementPanel(QWidget):
             f"Rendered {'IEM' if use_iem else 'Flat'} audition WAV ({'playing' if ok else 'saved'}): {wav_path.name}"
         )
 
+    def _start_bg_task(self, fn, on_ok, status_label: str) -> None:
+        self.lbl_tools_status.setText(f"{status_label}...")
+        worker = FunctionWorker(fn, self)
+        self._active_workers.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+
+        worker.finished_ok.connect(lambda res: (_cleanup(), on_ok(res)))
+        worker.failed.connect(lambda err: (_cleanup(), self.txt_adv_report.setPlainText(f"{status_label} エラー: {err}")))
+        worker.start()
+
+    def shutdown_worker(self) -> None:
+        for w in list(self._active_workers):
+            shutdown_worker(w, timeout_ms=3000)
+        self._active_workers.clear()
+
     def _run_monte_carlo(self) -> None:
-        tol = run_monte_carlo_tolerance(self._project, n_runs=36)
-        self._latest_tolerance = tol
-        self.tolerance_ready.emit(tol)
-        self.lbl_tools_status.setText(
-            f"Monte Carlo ({tol.n_runs} runs): P05–P95 max spread {tol.max_spread_db:.2f} dB (mean {tol.mean_spread_db:.2f} dB)"
-        )
+        snap = self._project.model_copy(deep=True)
+
+        def _on_ok(tol: ToleranceResult) -> None:
+            self._latest_tolerance = tol
+            self.tolerance_ready.emit(tol)
+            self.lbl_tools_status.setText(
+                f"Monte Carlo ({tol.n_runs} runs): P05–P95 max spread {tol.max_spread_db:.2f} dB (mean {tol.mean_spread_db:.2f} dB)"
+            )
+
+        self._start_bg_task(lambda: run_monte_carlo_tolerance(snap, n_runs=36), _on_ok, "Monte Carlo 解析中")
 
     def _clear_monte_carlo(self) -> None:
         self._latest_tolerance = None
@@ -523,9 +547,14 @@ class MeasurementPanel(QWidget):
         )
 
     def _run_zout_sweep(self) -> None:
-        res = run_zout_sweep(self._project)
-        self.txt_adv_report.setPlainText(res.summary)
-        self.sweep_overlays_ready.emit({k: (res.freqs, v) for k, v in res.curves_db.items()})
+        snap = self._project.model_copy(deep=True)
+
+        def _on_ok(res) -> None:
+            self.txt_adv_report.setPlainText(res.summary)
+            self.sweep_overlays_ready.emit({k: (res.freqs, v) for k, v in res.curves_db.items()})
+            self.lbl_tools_status.setText("Zout スイープ完了")
+
+        self._start_bg_task(lambda: run_zout_sweep(snap), _on_ok, "Zout スイープ計算中")
 
     def _run_zobel_design(self) -> None:
         res = design_zobel_network(self._project, snap_series="E12")
@@ -533,16 +562,26 @@ class MeasurementPanel(QWidget):
         self.project_updated.emit(res.compensated_project)
 
     def _run_fit_sweep(self) -> None:
-        res = run_fit_sensitivity_sweep(self._project)
-        self.txt_adv_report.setPlainText(res.summary)
-        overlays = {k: (res.freqs, v) for k, v in res.depth_curves_db.items()}
-        overlays.update({k: (res.freqs, v) for k, v in res.leak_curves_db.items()})
-        self.sweep_overlays_ready.emit(overlays)
+        snap = self._project.model_copy(deep=True)
+
+        def _on_ok(res) -> None:
+            self.txt_adv_report.setPlainText(res.summary)
+            overlays = {k: (res.freqs, v) for k, v in res.depth_curves_db.items()}
+            overlays.update({k: (res.freqs, v) for k, v in res.leak_curves_db.items()})
+            self.sweep_overlays_ready.emit(overlays)
+            self.lbl_tools_status.setText("装着深度・密閉リーク感度完了")
+
+        self._start_bg_task(lambda: run_fit_sensitivity_sweep(snap), _on_ok, "装着感度計算中")
 
     def _run_vent_sweep(self) -> None:
-        res = analyze_vent_and_isolation(self._project)
-        self.txt_adv_report.setPlainText(res.summary)
-        self.sweep_overlays_ready.emit({k: (res.freqs, v) for k, v in res.curves_db.items()})
+        snap = self._project.model_copy(deep=True)
+
+        def _on_ok(res) -> None:
+            self.txt_adv_report.setPlainText(res.summary)
+            self.sweep_overlays_ready.emit({k: (res.freqs, v) for k, v in res.curves_db.items()})
+            self.lbl_tools_status.setText("ベント・遮音解析完了")
+
+        self._start_bg_task(lambda: analyze_vent_and_isolation(snap), _on_ok, "ベント・遮音解析中")
 
     def _run_helmholtz_notch(self) -> None:
         updated, _pk, _spec, msg = apply_helmholtz_notch_to_peak(self._project)
@@ -554,13 +593,23 @@ class MeasurementPanel(QWidget):
         self.txt_adv_report.setPlainText(res.summary)
 
     def _run_lr_shift(self) -> None:
-        res = analyze_lr_image_shift(self._project, n_pairs=24)
-        self.txt_adv_report.setPlainText(res.summary)
+        snap = self._project.model_copy(deep=True)
+
+        def _on_ok(res) -> None:
+            self.txt_adv_report.setPlainText(res.summary)
+            self.lbl_tools_status.setText("L/R 音像ズレ診断完了")
+
+        self._start_bg_task(lambda: analyze_lr_image_shift(snap, n_pairs=24), _on_ok, "L/R 音像ズレ計算中")
 
     def _run_dfm_audit(self) -> None:
+        snap = self._project.model_copy(deep=True)
         shell = self._get_shell_summary() if self._get_shell_summary is not None else None
-        res = audit_3d_print_dfm(self._project, shell_summary=shell)
-        self.txt_adv_report.setPlainText(res.summary)
+
+        def _on_ok(res) -> None:
+            self.txt_adv_report.setPlainText(res.summary)
+            self.lbl_tools_status.setText("3Dプリント DFM 診断完了")
+
+        self._start_bg_task(lambda: audit_3d_print_dfm(snap, shell_summary=shell), _on_ok, "DFM 診断中")
 
     def _clear_sweeps(self) -> None:
         self.sweep_overlays_ready.emit(None)

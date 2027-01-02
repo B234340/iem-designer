@@ -46,6 +46,7 @@ from iem_designer.models import (
     TubeSegment,
     VentSpec,
 )
+from iem_designer.models.crossover import TransformerElecSpec
 
 from .collapsible import CollapsibleSection, make_guide_banner
 
@@ -114,7 +115,7 @@ class DriverEditorWidget(QWidget):
         form_root = QVBoxLayout(scroll_inner)
         form_root.setContentsMargins(2, 2, 2, 2)
 
-        # Basic group: put 42-driver catalog & search right at the TOP so users see all drivers immediately!
+        # Basic group: put 88-driver catalog & search right at the TOP so users see all drivers immediately!
         basic_group = QGroupBox("チャンネル & ドライバ")
         basic_form = QFormLayout(basic_group)
 
@@ -418,6 +419,49 @@ class DriverEditorWidget(QWidget):
             CollapsibleSection("詳細音響設定（ベント・ヘルムホルツ共鳴 / Y字共通ノズル）", adv_acoust_wrap, collapsed=True)
         )
 
+        # Extended crossover topology (parallel RC bypass, 3rd/4th-order stage 2, inductor DCR, EST transformer)
+        ext_xo_wrap = QWidget()
+        ext_xo_lay = QFormLayout(ext_xo_wrap)
+        self.spin_rs_bypass_c = _make_spin(0.0, 220.0, 0.1, 2, " µF")
+        self.spin_ls_dcr = _make_spin(0.0, 100.0, 0.5, 2, " Ω")
+        self.spin_lp_dcr = _make_spin(0.0, 100.0, 0.5, 2, " Ω")
+        self.spin_st2_cs = _make_spin(0.0, 220.0, 0.1, 2, " µF")
+        self.spin_st2_ls = _make_spin(0.0, 20.0, 0.05, 3, " mH")
+        self.spin_st2_cp = _make_spin(0.0, 220.0, 0.1, 2, " µF")
+        self.spin_st2_lp = _make_spin(0.0, 20.0, 0.05, 3, " mH")
+        self.chk_tf_enabled = QCheckBox("EST 昇圧トランス電気モデルを有効化")
+        self.spin_tf_ratio = _make_spin(1.0, 50.0, 0.5, 1, " :1")
+        self.spin_tf_max_v = _make_spin(0.1, 10.0, 0.1, 2, " Vrms")
+        for w in (
+            self.spin_rs_bypass_c,
+            self.spin_ls_dcr,
+            self.spin_lp_dcr,
+            self.spin_st2_cs,
+            self.spin_st2_ls,
+            self.spin_st2_cp,
+            self.spin_st2_lp,
+            self.chk_tf_enabled,
+            self.spin_tf_ratio,
+            self.spin_tf_max_v,
+        ):
+            if hasattr(w, "stateChanged"):
+                w.stateChanged.connect(self._apply_edits)
+            else:
+                w.valueChanged.connect(self._apply_edits)
+        ext_xo_lay.addRow("Rs並列バイパス Cb:", self.spin_rs_bypass_c)
+        ext_xo_lay.addRow("Ls DCR:", self.spin_ls_dcr)
+        ext_xo_lay.addRow("Lp DCR:", self.spin_lp_dcr)
+        ext_xo_lay.addRow("2段目 直列 Cs2:", self.spin_st2_cs)
+        ext_xo_lay.addRow("2段目 直列 Ls2:", self.spin_st2_ls)
+        ext_xo_lay.addRow("2段目 並列 Cp2:", self.spin_st2_cp)
+        ext_xo_lay.addRow("2段目 並列 Lp2:", self.spin_st2_lp)
+        ext_xo_lay.addRow(self.chk_tf_enabled)
+        ext_xo_lay.addRow("トランス巻数比 N:", self.spin_tf_ratio)
+        ext_xo_lay.addRow("トランス耐入力:", self.spin_tf_max_v)
+        form_root.addWidget(
+            CollapsibleSection("拡張クロスオーバー（RCバイパス / 3・4次 / DCR / ESTトランス）", ext_xo_wrap, collapsed=True)
+        )
+
         form_root.addStretch(1)
         scroll.setWidget(scroll_inner)
         outer.addWidget(scroll, stretch=1)
@@ -609,6 +653,16 @@ class DriverEditorWidget(QWidget):
             self.spin_nr.setValue(xo.notch_r_ohm or 0.0)
             self.spin_nl.setValue(xo.notch_l_mh or 0.0)
             self.spin_nc.setValue(xo.notch_c_uf or 0.0)
+            self.spin_rs_bypass_c.setValue(xo.series_r_bypass_c_uf or 0.0)
+            self.spin_ls_dcr.setValue(xo.series_l_dcr_ohm)
+            self.spin_lp_dcr.setValue(xo.shunt_l_dcr_ohm)
+            self.spin_st2_cs.setValue(xo.stage2_series_c_uf or 0.0)
+            self.spin_st2_ls.setValue(xo.stage2_series_l_mh or 0.0)
+            self.spin_st2_cp.setValue(xo.stage2_shunt_c_uf or 0.0)
+            self.spin_st2_lp.setValue(xo.stage2_shunt_l_mh or 0.0)
+            self.chk_tf_enabled.setChecked(xo.transformer.enabled)
+            self.spin_tf_ratio.setValue(xo.transformer.turns_ratio)
+            self.spin_tf_max_v.setValue(xo.transformer.max_input_vrms)
 
             ac = ch.acoustic
             d_idx = self.combo_damper.findText(ac.damper_name)
@@ -845,16 +899,28 @@ class DriverEditorWidget(QWidget):
         ch.crossover = CrossoverNetwork(
             enabled=self.chk_xover_enabled.isChecked(),
             series_r_ohm=float(self.spin_rs.value()),
+            series_r_bypass_c_uf=float(self.spin_rs_bypass_c.value()) or None,
             series_c_uf=float(self.spin_cs.value()) or None,
             series_l_mh=float(self.spin_ls.value()) or None,
+            series_l_dcr_ohm=float(self.spin_ls_dcr.value()),
             shunt_r_ohm=float(self.spin_rp.value()) or None,
             shunt_c_uf=float(self.spin_cp.value()) or None,
             shunt_l_mh=float(self.spin_lp.value()) or None,
+            shunt_l_dcr_ohm=float(self.spin_lp_dcr.value()),
+            stage2_series_c_uf=float(self.spin_st2_cs.value()) or None,
+            stage2_series_l_mh=float(self.spin_st2_ls.value()) or None,
+            stage2_shunt_c_uf=float(self.spin_st2_cp.value()) or None,
+            stage2_shunt_l_mh=float(self.spin_st2_lp.value()) or None,
             zobel_r_ohm=float(self.spin_zr.value()) or None,
             zobel_c_uf=float(self.spin_zc.value()) or None,
             notch_r_ohm=float(self.spin_nr.value()) or None,
             notch_l_mh=float(self.spin_nl.value()) or None,
             notch_c_uf=float(self.spin_nc.value()) or None,
+            transformer=TransformerElecSpec(
+                enabled=self.chk_tf_enabled.isChecked(),
+                turns_ratio=float(self.spin_tf_ratio.value()),
+                max_input_vrms=float(self.spin_tf_max_v.value()),
+            ),
         )
 
         vent = VentSpec(

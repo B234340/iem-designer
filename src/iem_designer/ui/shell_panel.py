@@ -7,6 +7,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -35,6 +36,7 @@ from iem_designer.models import IEMProject, TubeSegment, transformer_owner_id, w
 
 from .collapsible import CollapsibleSection, make_guide_banner
 from .plot_panel import CHANNEL_COLORS
+from .workers import FunctionWorker, shutdown_worker
 
 
 class ShellPanel(QWidget):
@@ -48,6 +50,7 @@ class ShellPanel(QWidget):
         self._project = project
         self._shell_summary: Optional[dict] = None
         self._updating = False
+        self._worker: Optional[FunctionWorker] = None
         self.view_3d = None  # Main interactive 3D viewport lives in center canvas
 
         outer = QVBoxLayout(self)
@@ -195,6 +198,22 @@ class ShellPanel(QWidget):
         nozzle_form.addRow(act_grid)
         layout.addWidget(nozzle_group)
 
+        # Internal hardware keep-outs (Crossover PCB / 2-Pin or MMCX socket)
+        ko_group = QGroupBox("内部ハードウェア Keep-out (PCB / ソケット)")
+        ko_form = QFormLayout(ko_group)
+        self.chk_ko_pcb = QCheckBox("クロスオーバー PCB を確保 (7.0×5.0×1.8 mm)")
+        self.chk_ko_socket = QCheckBox("コネクタソケットを確保")
+        self.combo_ko_socket_type = QComboBox()
+        self.combo_ko_socket_type.addItem("2-Pin 0.78mm (5.2×3.8×3.2 mm)", "2pin_078")
+        self.combo_ko_socket_type.addItem("MMCX (4.6×4.6×3.8 mm)", "mmcx")
+        for w in (self.chk_ko_pcb, self.chk_ko_socket):
+            w.stateChanged.connect(self._on_keepouts_edited)
+        self.combo_ko_socket_type.currentIndexChanged.connect(self._on_keepouts_edited)
+        ko_form.addRow(self.chk_ko_pcb)
+        ko_form.addRow(self.chk_ko_socket)
+        ko_form.addRow("ソケット種別:", self.combo_ko_socket_type)
+        layout.addWidget(ko_group)
+
         layout.addStretch(1)
         scroll.setWidget(inner)
         outer.addWidget(scroll)
@@ -228,6 +247,12 @@ class ShellPanel(QWidget):
         self.spin_ny.setValue(ny)
         self.spin_nz.setValue(nz)
         self._update_nozzle_normal_label()
+        ko = project.hardware_keepouts
+        self.chk_ko_pcb.setChecked(ko.pcb.enabled)
+        self.chk_ko_socket.setChecked(ko.socket.enabled)
+        s_idx = self.combo_ko_socket_type.findData(ko.socket_type)
+        if s_idx >= 0:
+            self.combo_ko_socket_type.setCurrentIndex(s_idx)
 
         self.combo_ch.clear()
         for ch in with_transformers(project.channels):
@@ -434,30 +459,60 @@ class ShellPanel(QWidget):
                 ch.acoustic.tubes = [TubeSegment(length_mm=bore_len, inner_diameter_mm=ch_id)]
         self.nozzle_applied.emit()
 
+    def _on_keepouts_edited(self) -> None:
+        if self._updating:
+            return
+        ko = self._project.hardware_keepouts
+        ko.pcb.enabled = self.chk_ko_pcb.isChecked()
+        ko.socket.enabled = self.chk_ko_socket.isChecked()
+        s_type = str(self.combo_ko_socket_type.currentData() or "2pin_078")
+        ko.apply_socket_preset(s_type)
+        self._refresh_views_and_audit()
+        self.nozzle_applied.emit()
+
+    def shutdown_worker(self) -> None:
+        shutdown_worker(self._worker, timeout_ms=3000)
+
     def _export_guide_stl(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Guide STL", f"{self._project.name}_guide.stl", "STL (*.stl);;All Files (*.*)"
         )
-        if path:
+        if not path:
+            return
+        try:
             export_layout_guide_stl(self._project, path)
             self.lbl_audit.setText(self.lbl_audit.text() + f"\nSTL出力: {path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "STL 出力失敗", f"STL を出力できませんでした:\n{exc}")
 
     def _auto_pack(self) -> None:
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            ok, packed, msg = auto_pack_drivers_checked(self._project, self._shell_summary)
-        finally:
-            QApplication.restoreOverrideCursor()
-        if not ok:
-            self.lbl_audit.setText(msg)
-            QMessageBox.warning(self, "自動配置を中止しました", msg)
+        if self._worker is not None and self._worker.isRunning():
             return
-        for src, dst in zip(packed.channels, self._project.channels):
-            dst.placement = src.placement
-            dst.transformer_placement = src.transformer_placement
-        self._load_selected_placement(self.combo_ch.currentIndex())
-        self._refresh_views_and_audit()
-        self.nozzle_applied.emit()
+        self.lbl_audit.setText("自動配置を計算中...")
+        snap = self._project.model_copy(deep=True)
+        summary = self._shell_summary
+
+        def _on_done(result) -> None:
+            ok, packed, msg = result
+            if not ok:
+                self.lbl_audit.setText(msg)
+                QMessageBox.warning(self, "自動配置を中止しました", msg)
+                return
+            for src, dst in zip(packed.channels, self._project.channels):
+                dst.placement = src.placement
+                dst.transformer_placement = src.transformer_placement
+            self._load_selected_placement(self.combo_ch.currentIndex())
+            self._refresh_views_and_audit()
+            self.nozzle_applied.emit()
+
+        def _on_fail(err: str) -> None:
+            self.lbl_audit.setText(f"自動配置エラー: {err}")
+            QMessageBox.warning(self, "自動配置エラー", err)
+
+        self._worker = FunctionWorker(lambda: auto_pack_drivers_checked(snap, summary), self)
+        self._worker.finished_ok.connect(_on_done)
+        self._worker.failed.connect(_on_fail)
+        self._worker.start()
 
     def _sync_cavity_volume(self) -> None:
         vol_mm3 = estimate_internal_cavity_volume_mm3(self._project, self._shell_summary)
@@ -470,6 +525,10 @@ class ShellPanel(QWidget):
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Fusion 360 Script", f"{self._project.name}_fusion.py", "Python (*.py);;All Files (*.*)"
         )
-        if path:
+        if not path:
+            return
+        try:
             export_fusion360_script(self._project, path)
             self.lbl_audit.setText(self.lbl_audit.text() + f"\nFusion .py 出力: {path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Fusion スクリプト出力失敗", f"スクリプトを出力できませんでした:\n{exc}")

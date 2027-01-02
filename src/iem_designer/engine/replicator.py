@@ -977,9 +977,9 @@ def replicate_iem_from_fr(
 
     # Stage 2: Joint continuous least-squares optimization (keep better of original vs upgraded topology)
     def _eval_weighted_cost(proj: IEMProject) -> float:
-        r = simulate_project(proj, freqs=freqs, residual_only=True, need_group_delay=phase_coherence_focus)
-        r_al = _align_sim_to_ref_global(freqs, r.total_spl_db, ref_aligned)
-        res = build_hf_peak_aware_residuals(freqs, r_al, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
+        r = simulate_project(proj, freqs=opt_freqs, residual_only=True, need_group_delay=phase_coherence_focus)
+        r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
+        res = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
         if phase_coherence_focus:
             pv = build_phase_coherence_residuals(r, weight=1.0)
             if pv.size > 0:
@@ -988,7 +988,7 @@ def replicate_iem_from_fr(
         if zv.size > 0:
             res = np.concatenate([res, zv])
         if not allow_virtual_gain:
-            res = np.concatenate([res, build_passive_regularization_residual(proj, r, freqs, init_mid_spl_db)])
+            res = np.concatenate([res, build_passive_regularization_residual(proj, r, opt_freqs, init_mid_spl_db)])
         return float(0.5 * np.dot(res, res))
 
     specs, x0, lb, ub = _collect_decision_specs(
@@ -1132,12 +1132,14 @@ def replicate_iem_from_fr(
             ref_peaks,
             high_freq_focus=high_freq_focus,
             phase_coherence_focus=phase_coherence_focus,
+            min_impedance_ohm=min_impedance_ohm,
             cancel_event=cancel_event,
         )
-        if _eval_weighted_cost(pol_backup) < best_cost:
+        cand_cost = _eval_weighted_cost(pol_backup)
+        if cand_cost < best_cost:
             work = pol_backup
             pol_label = cand_pol
-            best_cost = _eval_weighted_cost(work)
+            best_cost = cand_cost
 
         if "NOTCH" in allowed and "L" in allowed and "C" in allowed:
             notch_backup = work.model_copy(deep=True)

@@ -495,6 +495,23 @@ def coupler_load_admittance(
     return out
 
 
+_EAR_CANAL_RADIUS_M = 3.75e-3
+
+
+def _append_exit_end_correction(
+    freqs: np.ndarray,
+    abcd: ABCD,
+    exit_radius_m: float,
+    rho: float,
+    coupler: Optional[CouplerSpec] = None,
+) -> ABCD:
+    """Append Karal/Ingard radiation step inertance from nozzle exit into the 7.5 mm ear canal."""
+    c_type = coupler.coupler_type if coupler is not None else "iec711_std"
+    if c_type == "simple" or exit_radius_m <= 0.0 or exit_radius_m >= _EAR_CANAL_RADIUS_M:
+        return abcd
+    return _matmul_abcd(abcd, _step_discontinuity_abcd(freqs, exit_radius_m, _EAR_CANAL_RADIUS_M, rho))
+
+
 def _reference_spout_transfer(freqs: np.ndarray, z_src_mks: float) -> np.ndarray:
     """Reference transfer of a bare datasheet spout (2 mm x 1.5 mm, no damper) into sealed IEC 711."""
     cache_key = (_freq_cache_key(freqs), float(z_src_mks))
@@ -509,7 +526,9 @@ def _reference_spout_transfer(freqs: np.ndarray, z_src_mks: float) -> np.ndarray
         tubes=[TubeSegment(length_mm=2.0, inner_diameter_mm=1.5)],
         damper_resistance_ohm=0.0,
     )
-    a_r, b_r, c_r_el, d_r = build_branch_abcd(freqs, ref_path, env=None)
+    abcd_r = build_branch_abcd(freqs, ref_path, env=None)
+    abcd_r = _append_exit_end_correction(freqs, abcd_r, 0.75e-3, rho_r, CouplerSpec(coupler_type="iec711_std"))
+    a_r, b_r, c_r_el, d_r = abcd_r
     y_ref, h_canal_ref = coupler_load_admittance(
         freqs, coupler=CouplerSpec(coupler_type="iec711_std"), rho=rho_r, c=c_r, mu=mu_r
     )
@@ -536,12 +555,30 @@ def evaluate_acoustic_path(
     """
     freqs = np.asarray(freqs, dtype=float)
     seal_leak = float(coupler.seal_leak_ratio) if coupler is not None else 0.0
-    if not path.tubes and path.damper_resistance_ohm <= 0.0 and seal_leak <= 0.0:
+    is_default_coupler = coupler is None or (
+        coupler.coupler_type == "iec711_std"
+        and abs(float(coupler.insertion_depth_mm) - 11.0) < 1e-6
+        and seal_leak <= 0.0
+    )
+    is_default_env = env is None or (
+        abs(float(env.temperature_c) - 23.0) < 1e-6 and abs(float(env.pressure_kpa) - 101.325) < 1e-6
+    )
+    if (
+        not path.tubes
+        and path.damper_resistance_ohm <= 0.0
+        and not path.helmholtz_notch.enabled
+        and is_default_coupler
+        and is_default_env
+    ):
         return np.ones_like(freqs, dtype=np.complex128)
 
     z_src = float(driver_z_acoust_mks) if driver_z_acoust_mks is not None else BA_DRIVER_Z_ACOUST_MKS
     rho, c, mu = air_properties(env)
-    a, b, c_el, d = build_branch_abcd(freqs, path, env=env)
+    abcd = build_branch_abcd(freqs, path, env=env)
+    if path.tubes:
+        r_exit = max(float(path.tubes[-1].inner_diameter_mm) * 0.5e-3, 0.1e-3)
+        abcd = _append_exit_end_correction(freqs, abcd, r_exit, rho, coupler)
+    a, b, c_el, d = abcd
     y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
 
     denom = a + b * y_load + z_src * (c_el + d * y_load)
@@ -549,6 +586,49 @@ def evaluate_acoustic_path(
     h_ref = _reference_spout_transfer(freqs, z_src)
     h_acoust = h_full / np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
     return np.where(np.isfinite(h_acoust), h_acoust, 1.0 + 0j).astype(np.complex128)
+
+
+def solve_parallel_canal_coupling(
+    freqs: np.ndarray,
+    branch_abcds: list[ABCD],
+    branch_pressures: list[np.ndarray],
+    driver_z_acoust_mks: list[float],
+    exit_radii_m: list[float],
+    coupler: Optional[CouplerSpec] = None,
+    env: Optional[EnvironmentSpec] = None,
+) -> list[np.ndarray]:
+    """Solve mutual acoustic loading between N parallel Direct bores entering the ear canal.
+
+    For N == 1, reduces algebraically to the single-path `evaluate_acoustic_path` transfer.
+    For N >= 2, each bore sees the shunt admittance of the other bores at the canal entrance.
+    """
+    rho, c, mu = air_properties(env)
+    y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
+    y_sum = y_load.copy()
+    branch_y: list[np.ndarray] = []
+    branch_p_oc: list[np.ndarray] = []
+    for abcd, p_i, z_src, r_exit in zip(branch_abcds, branch_pressures, driver_z_acoust_mks, exit_radii_m, strict=True):
+        if r_exit > 0.0:
+            abcd = _append_exit_end_correction(freqs, abcd, r_exit, rho, coupler)
+        ai, bi, ci, di = abcd
+        denom_z = ci * z_src + ai
+        safe_dz = np.where(np.abs(denom_z) > 1e-24, denom_z, 1e-24 + 0j)
+        z_out_i = (di * z_src + bi) / safe_dz
+        y_out_i = 1.0 / np.where(np.abs(z_out_i) > 1e-18, z_out_i, 1e-18 + 0j)
+        p_oc_i = p_i / safe_dz
+        branch_y.append(y_out_i)
+        branch_p_oc.append(p_oc_i)
+        y_sum = y_sum + y_out_i
+
+    safe_y_sum = np.where(np.abs(y_sum) > 1e-24, y_sum, 1e-24 + 0j)
+    out: list[np.ndarray] = []
+    for y_out_i, p_oc_i, z_src in zip(branch_y, branch_p_oc, driver_z_acoust_mks):
+        h_ref = _reference_spout_transfer(freqs, z_src)
+        safe_h_ref = np.where(np.abs(h_ref) > 1e-18, h_ref, 1e-18 + 0j)
+        p_tip_i = (p_oc_i * y_out_i) / safe_y_sum
+        p_ear_i = (p_tip_i * h_canal) / safe_h_ref
+        out.append(np.where(np.isfinite(p_ear_i), p_ear_i, 0.0 + 0j).astype(np.complex128))
+    return out
 
 
 def solve_merged_junction(
@@ -559,6 +639,7 @@ def solve_merged_junction(
     coupler: Optional[CouplerSpec] = None,
     env: Optional[EnvironmentSpec] = None,
     driver_z_acoust_mks: Optional[list[float]] = None,
+    branch_exit_radii_m: Optional[list[float]] = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """True N-branch acoustic Y-junction solver with shared exit nozzle and driver loading.
 
@@ -571,6 +652,7 @@ def solve_merged_junction(
     rho, c, mu = air_properties(env)
     y_load, h_canal = coupler_load_admittance(freqs, coupler=coupler, rho=rho, c=c, mu=mu)
 
+    has_real_shared = shared_nozzle.enabled and float(shared_nozzle.length_mm) > 0.1
     if shared_nozzle.enabled:
         s_path = AcousticPath(
             tubes=[TubeSegment(length_mm=shared_nozzle.length_mm, inner_diameter_mm=shared_nozzle.inner_diameter_mm)],
@@ -578,9 +660,20 @@ def solve_merged_junction(
             damper_resistance_ohm=float(shared_nozzle.damper_resistance_ohm),
             damper_position_ratio=0.5,
         )
-        as_, bs_, cs_, ds_ = build_branch_abcd(freqs, s_path, env=env)
+        abcd_s = build_branch_abcd(freqs, s_path, env=env)
+        if has_real_shared:
+            r_exit_s = max(float(shared_nozzle.inner_diameter_mm) * 0.5e-3, 0.1e-3)
+            as_, bs_, cs_, ds_ = _append_exit_end_correction(freqs, abcd_s, r_exit_s, rho, coupler)
+        else:
+            as_, bs_, cs_, ds_ = abcd_s
     else:
         as_, bs_, cs_, ds_ = _identity_abcd(freqs.shape[0])
+
+    if not has_real_shared and branch_exit_radii_m is not None:
+        branch_abcds = [
+            _append_exit_end_correction(freqs, abcd_i, r_i, rho, coupler) if r_i > 0.0 else abcd_i
+            for abcd_i, r_i in zip(branch_abcds, branch_exit_radii_m, strict=True)
+        ]
 
     # Input admittance of shared nozzle + coupler load
     denom_s = as_ + bs_ * y_load
