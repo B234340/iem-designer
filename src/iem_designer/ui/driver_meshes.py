@@ -538,7 +538,20 @@ def _draw_est(
     is_sel: bool,
     is_coll: bool,
 ) -> np.ndarray:
-    """Draw an Electrostatic driver (step-up transformer block + dual gold tweeter capsules)."""
+    """Draw an Electrostatic driver (step-up transformer block + dual gold tweeter capsules).
+
+    With a nozzle length from the drawing, the package is the tweeter alone: a plain case with one nozzle.
+    """
+    if ch.driver.spout_length_mm is not None:
+        half = 0.5 * np.array([ch.driver.pkg_length_mm, ch.driver.pkg_width_mm, ch.driver.pkg_height_mm], dtype=float)
+        tip = float(half[0] + ch.driver.spout_length_mm)
+        _set_material(_COL_COLLISION if is_coll else _COL_SILVER, specular=(0.90, 0.92, 0.96, 1.0), shininess=85.0)
+        _draw_beveled_box(half[0], half[1], half[2], bevel=0.18, center=np.zeros(3))
+        _set_material(_COL_SELECT if is_sel else accent, specular=(0.82, 0.84, 0.88, 1.0), shininess=65.0)
+        _draw_beveled_box(half[0] * 0.5, half[1] * 0.7, 0.04, bevel=0.01, center=np.array([0.0, 0.0, half[2]]))
+        _set_material(_COL_NICKEL_DARK, specular=(0.88, 0.90, 0.95, 1.0), shininess=82.0)
+        _draw_cylinder(np.array([half[0], 0.0, 0.0]), np.array([tip, 0.0, 0.0]), 0.70, 0.70, segments=18, cap1=False)
+        return np.array([tip, 0.0, 0.0], dtype=float)
     hx = max(float(ch.driver.pkg_length_mm) * 0.5, 2.5)
     hy = max(float(ch.driver.pkg_width_mm) * 0.5, 2.0)
     hz = max(float(ch.driver.pkg_height_mm) * 0.5, 1.4)

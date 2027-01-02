@@ -80,15 +80,15 @@ def test_driver_character_matches_real_roles():
     ed_db = 20.0 * np.log10(np.abs(base_driver_response(f, ed)))
     assert ed_db[2] > ed_db[1] + 8.0
 
-    # CI-22955: woofer — strong at 100 Hz, deeply rolled off at 10 kHz
+    # CI-22955: woofer — rolled off at 10 kHz (the datasheet chart has a small local peak there, 24.8 dB down)
     ci = get_driver_preset("Knowles CI-22955 (Woofer BA)")
     ci_db = 20.0 * np.log10(np.abs(base_driver_response(f, ci)))
-    assert ci_db[0] > ci_db[3] + 25.0
+    assert ci_db[0] > ci_db[3] + 24.0
 
-    # WBFK-30095: tweeter — much louder at 10 kHz than at 100 Hz
+    # WBFK-30095: tweeter — louder at 10 kHz than at 100 Hz (8 dB on the datasheet chart; its bass is flat, not cut)
     wb = get_driver_preset("Knowles WBFK-30095 (Tweeter BA)")
     wb_db = 20.0 * np.log10(np.abs(base_driver_response(f, wb)))
-    assert wb_db[3] > wb_db[0] + 20.0
+    assert wb_db[3] > wb_db[0] + 7.0
 
 
 def test_minimum_phase_and_analytic_toggle():

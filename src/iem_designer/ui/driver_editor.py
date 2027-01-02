@@ -30,6 +30,7 @@ from iem_designer.data import (
     filter_driver_preset_names,
     get_damper_resistance,
     get_driver_preset,
+    is_driver_preset_name,
     list_driver_preset_names,
 )
 from iem_designer.engine.acoustics import C_SOUND, dd_cavity_summary, vent_helmholtz_hz
@@ -661,6 +662,15 @@ class DriverEditorWidget(QWidget):
         else:
             z_txt = "Analytic RLC model"
         text = f"FR: {fr_txt}\nZ: {z_txt}"
+        if d.data_status_label:
+            text += f"\nドライバーデータ: {d.data_status_label}"
+            if d.data_note:
+                text += f"（{d.data_note}）"
+        elif is_driver_preset_name(d.name):
+            text += "\n⚠ 登録データの更新前に保存されたドライバーです。プリセットを選び直すと新しい値になります。"
+        if d.needs_step_up_transformer:
+            size = f"、最大{d.transformer_size_label}" if d.transformer_size_label else ""
+            text += f"\n⚠ 駆動には昇圧トランス（別部品{size}）が必要です。3D配置には含まれないため、置き場所を別途確保してください。"
         for problem in channel_measurement_file_problems(ch):
             text += f"\n⚠ {problem}（内蔵データで計算中）"
         self.lbl_custom_files.setText(text)
@@ -975,8 +985,12 @@ class DriverPickerDialog(QDialog):
         self.list_widget.clear()
         for name in names:
             d = get_driver_preset(name)
-            text = f"{name}   [{d.driver_type.value} | {d.pkg_length_mm:.1f}×{d.pkg_width_mm:.1f}×{d.pkg_height_mm:.1f}mm]"
+            text = (
+                f"{name}   [{d.driver_type.value} | {d.pkg_length_mm:.1f}×{d.pkg_width_mm:.1f}×{d.pkg_height_mm:.1f}mm"
+                f" | {d.data_status_label}]"
+            )
             item = QListWidgetItem(text)
+            item.setToolTip(d.data_note)
             item.setData(Qt.ItemDataRole.UserRole, name)
             self.list_widget.addItem(item)
         if self.list_widget.count() > 0:

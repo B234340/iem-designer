@@ -9,6 +9,7 @@ from typing import Optional, Union
 
 import numpy as np
 
+from iem_designer.models.driver import DriverSpec
 from iem_designer.models.project import DriverChannel, IEMProject
 
 from .native_accel import (
@@ -368,6 +369,13 @@ def build_compact_driver_rotation(
     return rot
 
 
+def _est_spout_offset(driver: DriverSpec, length_mm: float) -> float:
+    """Distance from the body centre to the nozzle tip, matching `driver_meshes._draw_est`."""
+    if driver.spout_length_mm is not None:
+        return 0.5 * length_mm + driver.spout_length_mm
+    return max(0.5 * length_mm, 2.5) * 0.88 + 1.75
+
+
 def _driver_spout_pose(
     ch: DriverChannel,
     origin: np.ndarray,
@@ -392,7 +400,7 @@ def _driver_spout_pose(
     elif dtype_val == "PLANAR":
         spout_offset = max(float(ch.driver.pkg_height_mm) * 0.5, 0.9) + 1.75
     elif dtype_val == "EST":
-        spout_offset = max(float(ch.driver.pkg_length_mm) * 0.5, 2.5) * 0.88 + 1.75
+        spout_offset = _est_spout_offset(ch.driver, float(ch.driver.pkg_length_mm))
     elif dtype_val == "BCD":
         spout_offset = max(float(ch.driver.pkg_length_mm) * 0.5, 2.5)
     else:
@@ -1435,7 +1443,7 @@ def auto_pack_drivers_checked(
             elif align_z == 1:
                 spout_off = max(float(pkg_h) * 0.5, 0.9) + 1.75
             elif ch.driver.driver_type.value == "EST":
-                spout_off = max(float(pkg_l) * 0.5, 2.5) * 0.88 + 1.75
+                spout_off = _est_spout_offset(ch.driver, float(pkg_l))
             elif ch.driver.driver_type.value == "BCD" and all(m.driver.driver_type.value == "BCD" for m in members):
                 spout_off = max(float(pkg_l) * 0.5, 2.5)
             else:
@@ -2024,7 +2032,7 @@ def auto_pack_drivers_checked(
                 elif dtype_val == "PLANAR":
                     spout_off = max(float(ch.driver.pkg_height_mm) * 0.5, 0.9) + 1.75
                 elif dtype_val == "EST":
-                    spout_off = max(float(ch.driver.pkg_length_mm) * 0.5, 2.5) * 0.88 + 1.75
+                    spout_off = _est_spout_offset(ch.driver, float(ch.driver.pkg_length_mm))
                 elif dtype_val == "BCD":
                     spout_off = max(float(ch.driver.pkg_length_mm) * 0.5, 2.5)
                 else:

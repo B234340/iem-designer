@@ -59,8 +59,9 @@ def test_netlist_matches_the_simulated_impedance(name, tmp_path):
     z_sim = sim.total_impedance_ohm * np.exp(1j * np.deg2rad(sim.total_impedance_phase_deg))
     ratio = _bus_impedance(project, tmp_path / "a.cir") / z_sim
     # Damped BAs are not exactly realizable: the simulation damps |Z| but keeps the undamped angle
+    # (largest on the steep CI-22955 impedance peak: 3 degrees at 1.6 kHz).
     assert np.max(np.abs(20.0 * np.log10(np.abs(ratio)))) < 0.6
-    assert np.max(np.abs(ratio - 1.0)) < 0.08
+    assert np.max(np.abs(ratio - 1.0)) < 0.09
 
 
 def test_netlist_includes_dd_cavity_and_damper_effects(tmp_path):

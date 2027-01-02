@@ -16,6 +16,16 @@ class DriverType(str, Enum):
     BCD = "BCD"
 
 
+DATA_STATUS_OFFICIAL = "official"
+DATA_STATUS_PARTIAL = "partial"
+DATA_STATUS_ESTIMATED = "estimated"
+DATA_STATUS_LABELS = {
+    DATA_STATUS_OFFICIAL: "公式値",
+    DATA_STATUS_PARTIAL: "一部公式値・残りは推定値",
+    DATA_STATUS_ESTIMATED: "推定値",
+}
+
+
 class DriverSpec(BaseModel):
     """Electromechanical and acoustic specification for an IEM driver."""
 
@@ -41,6 +51,12 @@ class DriverSpec(BaseModel):
     pkg_length_mm: float = Field(default=6.5, gt=0.0, description="Package length [mm] for 3D layout checks")
     pkg_width_mm: float = Field(default=4.3, gt=0.0, description="Package width [mm] for 3D layout checks")
     pkg_height_mm: float = Field(default=3.0, gt=0.0, description="Package height [mm] for 3D layout checks")
+    spout_length_mm: Optional[float] = Field(
+        default=None, gt=0.0, description="Sound nozzle length from the drawing [mm] (EST only; None = generic shape)"
+    )
+    transformer_size_mm: Optional[tuple[float, float, float]] = Field(
+        default=None, description="Largest L x W x H of the separate step-up transformer [mm]; None = not known"
+    )
     use_measured_fr: bool = Field(
         default=True, description="Prefer built-in datasheet/measured FR & Z tables over analytic model"
     )
@@ -53,3 +69,30 @@ class DriverSpec(BaseModel):
     z_points: list[tuple[float, float]] = Field(
         default_factory=list, description="Built-in (freq_hz, impedance_ohm) anchor points"
     )
+    data_status: str = Field(
+        default="",
+        description="Where the built-in values come from: official / partial / estimated; empty = not recorded "
+        "(own driver, or saved before this field existed)",
+    )
+    data_note: str = Field(default="", description="Which values are confirmed and which are not")
+    data_url: str = Field(default="", description="Datasheet address for confirmed values")
+
+    @property
+    def data_status_label(self) -> str:
+        """Short Japanese label for `data_status`, or an empty string when it is not recorded."""
+        return DATA_STATUS_LABELS.get(self.data_status, "")
+
+    @property
+    def transformer_size_label(self) -> str:
+        """Transformer size as text, or an empty string when it is not known."""
+        size = self.transformer_size_mm
+        return "×".join(f"{v:.2f}" for v in size) + " mm" if size else ""
+
+    @property
+    def needs_step_up_transformer(self) -> bool:
+        """True for electrostatic tweeters, which a headphone output can only drive through a transformer.
+
+        Piezo and MEMS parts share the EST type in the catalogue but are driven differently.
+        """
+        text = f"{self.id} {self.name}".lower()
+        return self.driver_type == DriverType.EST and not any(k in text for k in ("piezo", "pzt", "mems"))

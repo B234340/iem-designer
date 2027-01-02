@@ -7,6 +7,7 @@ from typing import Union
 
 import numpy as np
 
+from iem_designer.models.driver import DriverSpec
 from iem_designer.models.project import DriverChannel, IEMProject
 
 from .io_measurements import find_measurement_file_problems
@@ -138,6 +139,10 @@ def export_spice_netlist(project: IEMProject, output_path: Union[str, Path]) -> 
     return target
 
 
+def _data_note(driver: DriverSpec) -> str:
+    return f"; Data={driver.data_status}" if driver.data_status else ""
+
+
 def export_bom_csv(project: IEMProject, output_path: Union[str, Path]) -> Path:
     """Export bill of materials (drivers, crossover RLC, dampers, tubes) as UTF-8 CSV."""
     target = Path(output_path)
@@ -148,7 +153,15 @@ def export_bom_csv(project: IEMProject, output_path: Union[str, Path]) -> Path:
         if not ch.enabled:
             continue
         pol_note = "Inverted" if ch.invert_polarity else "Normal"
-        rows.append((ch.label, "Driver", ch.driver.name, "1", f"Type={ch.driver.driver_type.value}; Polarity={pol_note}"))
+        rows.append((ch.label, "Driver", ch.driver.name, "1", f"Type={ch.driver.driver_type.value}; Polarity={pol_note}{_data_note(ch.driver)}"))
+        if ch.driver.needs_step_up_transformer:
+            rows.append((
+                ch.label,
+                "Step-up Transformer",
+                f"For {ch.driver.name} ({ch.driver.transformer_size_label or 'size: see manufacturer'})",
+                "1",
+                "Separate part; not included in the 3D layout",
+            ))
         xo = ch.crossover
         if xo.enabled:
             if xo.series_r_ohm > 0:

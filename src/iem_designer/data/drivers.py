@@ -1,12 +1,21 @@
-"""IEM driver preset database (88 models) with datasheet-grounded IEC 711 FR & Z curves.
+"""IEM driver preset database (88 models).
 
-All embedded `fr_points` are referenced to 1 Vrms input (100 mV datasheet specs shifted +20 dB)
-coupled to an IEC 60318-4 (IEC 711) ear simulator.
+`official_drivers.py` holds the models whose values were read from the manufacturer's datasheet. Everything
+in this file is an approximation: typical curves built from a few parameters, or hand-entered shapes that
+could not be traced to a datasheet. `data_status` on each preset tells the two apart in the program.
+
+All `fr_points` are dB SPL at 1 Vrms into an IEC 60318-4 (IEC 711) ear simulator.
 """
 
 import numpy as np
 
-from iem_designer.models.driver import DriverSpec, DriverType
+from iem_designer.data.official_drivers import EST65DB01_TRANSFORMER_MM, OFFICIAL_DRIVERS
+from iem_designer.models.driver import (
+    DATA_STATUS_ESTIMATED,
+    DATA_STATUS_PARTIAL,
+    DriverSpec,
+    DriverType,
+)
 
 _STD_FREQS = np.array([
     20, 30, 45, 70, 100, 150, 220, 350, 500, 750, 1000,
@@ -110,7 +119,7 @@ def _make_driver(
 
 
 DRIVER_PRESETS: dict[str, DriverSpec] = {
-    # --- Core 11 Presets (Keys preserved verbatim) ---
+    # --- Core presets (keys are referred to by saved projects) ---
     "Generic 10mm Dynamic (DD)": DriverSpec(
         id="generic_10mm_dd",
         name="Generic 10mm Dynamic (DD)",
@@ -172,69 +181,6 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
             (20, 18.4), (50, 19.6), (85, 23.5), (110, 28.0), (150, 22.4),
             (250, 19.0), (600, 18.2), (1000, 18.5), (3000, 19.8), (8000, 22.5),
             (15000, 26.2), (20000, 29.5),
-        ],
-    ),
-    "Knowles CI-22955 (Woofer BA)": DriverSpec(
-        id="knowles_ci_22955",
-        name="Knowles CI-22955 (Woofer BA)",
-        driver_type=DriverType.BA,
-        manufacturer="Knowles",
-        role="Woofer",
-        sensitivity_db_spl_at_1v=132.0,
-        dc_resistance_ohm=28.0,
-        inductance_mh=8.0,
-        resonance_hz=2100.0,
-        q_factor=2.4,
-        impedance_peak_ohm=95.0,
-        low_cutoff_hz=22.0,
-        high_cutoff_hz=2600.0,
-        pkg_length_mm=9.47,
-        pkg_width_mm=7.18,
-        pkg_height_mm=4.10,
-        use_measured_fr=True,
-        fr_source="Knowles CI-22955-000 Datasheet (IEC 711, 1 Vrms = 100mV + 20 dB)",
-        fr_points=[
-            (20, 129.0), (30, 129.6), (50, 130.0), (80, 130.2), (120, 130.4),
-            (200, 130.6), (350, 130.9), (600, 131.3), (1000, 132.0), (1400, 133.5),
-            (1800, 136.5), (2100, 139.0), (2400, 137.2), (2800, 133.0), (3300, 128.0),
-            (4000, 121.5), (5000, 114.0), (6500, 106.5), (8500, 99.0), (11000, 92.5),
-            (15000, 86.0), (20000, 80.5),
-        ],
-        z_points=[
-            (20, 28.5), (50, 29.2), (100, 31.0), (200, 36.5), (400, 48.0),
-            (700, 64.0), (1000, 80.0), (1500, 108.0), (2100, 152.0), (2800, 128.0),
-            (4000, 118.0), (6000, 145.0), (10000, 210.0), (15000, 275.0), (20000, 340.0),
-        ],
-    ),
-    "Knowles HODVTEC-31618 (Dual Woofer BA)": DriverSpec(
-        id="knowles_hodvtec_31618",
-        name="Knowles HODVTEC-31618 (Dual Woofer BA)",
-        driver_type=DriverType.BA,
-        manufacturer="Knowles",
-        role="Woofer",
-        sensitivity_db_spl_at_1v=143.0,
-        dc_resistance_ohm=8.6,
-        inductance_mh=5.2,
-        resonance_hz=1650.0,
-        q_factor=2.2,
-        impedance_peak_ohm=55.0,
-        low_cutoff_hz=20.0,
-        high_cutoff_hz=2200.0,
-        pkg_length_mm=9.47,
-        pkg_width_mm=7.18,
-        pkg_height_mm=5.80,
-        use_measured_fr=True,
-        fr_source="Knowles HODVTEC-31618-000 Datasheet (IEC 711, 1 Vrms = 100mV + 20 dB)",
-        fr_points=[
-            (20, 142.0), (30, 142.5), (50, 142.8), (80, 142.8), (120, 142.6),
-            (200, 142.4), (350, 142.3), (600, 142.5), (1000, 143.0), (1300, 145.2),
-            (1650, 149.2), (1950, 146.5), (2400, 140.5), (3000, 133.0), (4000, 123.5),
-            (5500, 114.0), (7500, 105.0), (10000, 97.5), (14000, 90.0), (20000, 83.0),
-        ],
-        z_points=[
-            (20, 8.9), (50, 9.8), (100, 12.2), (200, 18.0), (400, 28.5),
-            (700, 39.5), (1000, 48.0), (1350, 62.0), (1650, 86.0), (2200, 68.0),
-            (3500, 74.0), (6000, 108.0), (10000, 165.0), (15000, 225.0), (20000, 285.0),
         ],
     ),
     "Sonion 38D1XJ (Dual Woofer BA)": DriverSpec(
@@ -331,37 +277,6 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
             (8000, 95.0), (12000, 130.0), (16000, 168.0), (20000, 205.0),
         ],
     ),
-    "Knowles WBFK-30095 (Tweeter BA)": DriverSpec(
-        id="knowles_wbfk_30095",
-        name="Knowles WBFK-30095 (Tweeter BA)",
-        driver_type=DriverType.BA,
-        manufacturer="Knowles",
-        role="Tweeter",
-        sensitivity_db_spl_at_1v=116.0,
-        dc_resistance_ohm=7.8,
-        inductance_mh=0.9,
-        resonance_hz=5800.0,
-        q_factor=3.0,
-        impedance_peak_ohm=42.0,
-        low_cutoff_hz=1800.0,
-        high_cutoff_hz=18000.0,
-        pkg_length_mm=5.00,
-        pkg_width_mm=2.73,
-        pkg_height_mm=1.93,
-        use_measured_fr=True,
-        fr_source="Knowles WBFK-30095-000 Datasheet (IEC 711, 1 Vrms = 100mV + 20 dB)",
-        fr_points=[
-            (20, 86.0), (50, 92.5), (100, 98.0), (200, 103.5), (400, 108.5),
-            (700, 112.8), (1000, 116.0), (1500, 119.5), (2200, 123.0), (3000, 126.2),
-            (4000, 129.0), (5000, 127.0), (6500, 124.2), (8000, 125.0), (10000, 128.5),
-            (12000, 126.8), (14500, 124.0), (17000, 122.0), (20000, 119.5),
-        ],
-        z_points=[
-            (20, 8.0), (100, 8.8), (300, 10.2), (600, 12.0), (1000, 13.8),
-            (2000, 19.5), (3500, 29.0), (5000, 44.0), (6000, 56.0), (8000, 38.0),
-            (10000, 46.0), (14000, 62.0), (20000, 84.0),
-        ],
-    ),
     "Knowles SWFK-31736 (Dual Tweeter BA)": DriverSpec(
         id="knowles_swfk_31736",
         name="Knowles SWFK-31736 (Dual Tweeter BA)",
@@ -439,6 +354,7 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
         pkg_length_mm=9.80,
         pkg_width_mm=6.50,
         pkg_height_mm=4.60,
+        transformer_size_mm=EST65DB01_TRANSFORMER_MM,
         use_measured_fr=True,
         fr_source="Sonion EST65QB02 Quad Super-Tweeter Typical (IEC 711, 1 Vrms)",
         fr_points=[
@@ -449,35 +365,6 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
         z_points=[
             (20, 68.0), (100, 62.0), (500, 52.0), (1000, 45.0), (2000, 38.0),
             (4000, 30.0), (7000, 24.0), (10000, 20.5), (15000, 17.5), (20000, 16.0),
-        ],
-    ),
-    "Sonion EST65DB01 (Dual High-Sens EST)": DriverSpec(
-        id="sonion_est65db01",
-        name="Sonion EST65DB01 (Dual High-Sens EST)",
-        driver_type=DriverType.EST,
-        manufacturer="Sonion",
-        role="Super-Tweeter",
-        sensitivity_db_spl_at_1v=109.5,
-        dc_resistance_ohm=65.0,
-        inductance_mh=0.45,
-        resonance_hz=14200.0,
-        q_factor=1.8,
-        impedance_peak_ohm=32.0,
-        low_cutoff_hz=4500.0,
-        high_cutoff_hz=38000.0,
-        pkg_length_mm=6.50,
-        pkg_width_mm=6.50,
-        pkg_height_mm=4.50,
-        use_measured_fr=True,
-        fr_source="Sonion EST65DB01 Dual High-Sens Super-Tweeter Typical (IEC 711, 1 Vrms)",
-        fr_points=[
-            (20, 53.5), (100, 61.5), (500, 73.5), (1000, 80.5), (2000, 89.0),
-            (3000, 95.5), (4500, 102.0), (6000, 106.0), (7500, 108.7), (9000, 110.3),
-            (11000, 111.7), (13000, 112.5), (15000, 112.7), (17500, 112.0), (20000, 111.0),
-        ],
-        z_points=[
-            (20, 98.0), (100, 90.0), (500, 76.0), (1000, 66.0), (2000, 56.0),
-            (4000, 44.0), (7000, 34.0), (10000, 27.5), (15000, 23.0), (20000, 20.0),
         ],
     ),
     "7-Layer Piezo Ceramic Tweeter (PZT)": DriverSpec(
@@ -600,43 +487,35 @@ DRIVER_PRESETS: dict[str, DriverSpec] = {
     ),
 }
 
-# --- Additional 72 Popular Drivers (total = 88) ---
+# --- Further drivers, curves synthesised from the parameters in each row ---
 _EXTRA_SPECS = [
-    # Knowles (21 more -> 26 total)
+    # Knowles
     ("Knowles DTEC-31118 (Dual Woofer BA)", "knowles_dtec_31118", "Knowles", "Woofer", DriverType.BA,
-     136.0, 10.5, 4.0, 1750, 2.2, 40.0, 20, 2400, (7.0, 5.2, 4.4), [(1750, 6.5, 2.1)], "Knowles DTEC-31118 Typical (IEC 711, 1 Vrms)", 2.5, 30.0),
+     136.0, 10.5, 4.0, 1750, 2.2, 40.0, 20, 2400, (7.87, 4.09, 5.59), [(1750, 6.5, 2.1)], "Knowles DTEC-31118 Typical (IEC 711, 1 Vrms)", 2.5, 30.0),
     ("Knowles VTEC-30000 (Vented Woofer BA)", "knowles_vtec_30000", "Knowles", "Woofer", DriverType.BA,
      131.0, 18.0, 3.6, 1600, 2.0, 44.0, 20, 2200, (7.0, 5.2, 3.4), [(1600, 5.5, 2.0)], "Knowles VTEC-30000 Typical (IEC 711, 1 Vrms)", 3.0, 34.0),
     ("Knowles ED-30008 (Mid/Full BA)", "knowles_ed_30008", "Knowles", "Mid", DriverType.BA,
      121.0, 28.0, 3.0, 2250, 2.9, 55.0, 110, 6600, (6.32, 4.31, 2.97), [(2250, 9.5, 2.7)], "Knowles ED-30008 Typical (IEC 711, 1 Vrms)", 0.0, 48.0),
     ("Knowles FK-23451 (Mid/High BA)", "knowles_fk_23451", "Knowles", "Mid", DriverType.BA,
-     120.5, 19.5, 1.8, 3200, 2.6, 38.0, 150, 8500, (5.0, 2.73, 1.98), [(3200, 7.5, 2.4), (7500, 3.5, 2.8)], "Knowles FK-23451 Typical (IEC 711, 1 Vrms)", 0.0, 28.0),
-    ("Knowles RAB-32033 (Full-Range BA)", "knowles_rab_32033", "Knowles", "Full", DriverType.BA,
-     120.0, 32.0, 2.6, 2700, 2.5, 48.0, 65, 7800, (5.2, 3.0, 2.2), [(2700, 6.5, 2.4), (6600, 3.0, 2.8)], "Knowles RAB-32033 Typical (IEC 711, 1 Vrms)", 0.5, 44.0),
+     109.5, 360.0, 83.0, 3200, 2.6, 0.0, 20, 8500, (5.00, 2.73, 1.93), [(3200, 7.5, 2.4), (7500, 3.5, 2.8)], "Knowles FK-23451 Typical (IEC 711, 1 Vrms)", 0.0, 630.0),
     ("Knowles RDE-33729 (High-Output Mid BA)", "knowles_rde_33729", "Knowles", "Mid", DriverType.BA,
      127.0, 9.5, 1.7, 2400, 2.5, 32.0, 80, 7500, (6.3, 4.3, 3.0), [(2400, 8.0, 2.4)], "Knowles RDE-33729 Typical (IEC 711, 1 Vrms)", 0.5, 19.0),
-    ("Knowles SR-32453 (Tweeter BA)", "knowles_sr_32453", "Knowles", "Tweeter", DriverType.BA,
-     118.0, 12.0, 0.85, 5600, 2.8, 30.0, 1800, 19500, (5.0, 2.73, 2.0), [(4900, 5.5, 2.5), (11000, 5.5, 2.8)], "Knowles SR-32453 Typical (IEC 711, 1 Vrms)", 0.0, 18.0),
-    ("Knowles GQ-30783-000 (Dual 2-Way BA)", "knowles_gq_30783_000", "Knowles", "Full", DriverType.BA,
-     129.5, 18.0, 3.2, 2400, 2.4, 35.0, 70, 13500, (6.30, 4.29, 6.30), [(2400, 6.5, 2.3), (9000, 4.5, 2.8)], "Knowles GQ-30783-000 Datasheet (IEC 711, 1 Vrms = 100mV + 20 dB)", 0.5, 39.4),
     ("Knowles SWFK-32625 (Dual Tweeter BA)", "knowles_swfk_32625", "Knowles", "Tweeter", DriverType.BA,
      116.5, 4.5, 0.55, 5800, 2.8, 22.0, 1800, 19000, (6.60, 2.73, 3.86), [(4800, 6.0, 2.5), (10500, 6.0, 2.8)], "Knowles SWFK-32625 Typical (IEC 711, 1 Vrms = 100mV + 20 dB)", 0.0, 7.0),
     ("Knowles CI-30120 (Woofer BA)", "knowles_ci_30120", "Knowles", "Woofer", DriverType.BA,
      134.5, 16.5, 4.5, 2200, 2.3, 65.0, 22, 3200, (9.47, 7.18, 4.10), [(2200, 7.0, 2.2)], "Knowles CI-30120 Typical (IEC 711, 1 Vrms = 100mV + 20 dB)", 1.5, 41.0),
     ("Knowles DTEC-30265 (Dual Woofer BA)", "knowles_dtec_30265", "Knowles", "Woofer", DriverType.BA,
-     134.0, 9.5, 4.2, 1850, 2.3, 42.0, 20, 2600, (7.0, 5.2, 4.4), [(1850, 7.5, 2.2)], "Knowles DTEC-30265 Typical (IEC 711, 1 Vrms)", 2.0, 32.0),
+     134.0, 15.0, 4.3, 1500, 1.5, 8.85, 20, 2600, (7.87, 4.09, 5.59), [(1850, 7.5, 2.2)], "Knowles DTEC-30265 Typical (IEC 711, 1 Vrms)", 2.0),
     ("Knowles GV-32830 (Woofer BA)", "knowles_gv_32830", "Knowles", "Woofer", DriverType.BA,
      131.5, 16.0, 3.8, 1950, 2.1, 48.0, 24, 2400, (7.2, 4.9, 3.5), [(1950, 6.5, 2.0)], "Knowles GV-32830 Typical (IEC 711, 1 Vrms)", 1.5, 36.0),
-    ("Knowles RAB-32257 (Full-Range BA)", "knowles_rab_32257", "Knowles", "Full", DriverType.BA,
-     121.0, 22.0, 2.1, 2600, 2.6, 40.0, 80, 7200, (5.2, 3.0, 2.2), [(2600, 7.0, 2.5), (6200, 3.5, 3.0)], "Knowles RAB-32257 Typical (IEC 711, 1 Vrms)", 0.0, 34.0),
     ("Knowles ED-30262 (Mid/Full BA)", "knowles_ed_30262", "Knowles", "Mid", DriverType.BA,
      125.0, 8.2, 1.9, 2300, 2.9, 34.0, 100, 6800, (6.3, 4.3, 3.0), [(2300, 10.5, 2.8)], "Knowles ED-30262 Typical (IEC 711, 1 Vrms)", 0.0, 18.0),
     ("Knowles FK-30985 (Mid/Full BA)", "knowles_fk_30985", "Knowles", "Mid", DriverType.BA,
      122.0, 15.0, 1.6, 3100, 2.7, 36.0, 140, 8200, (5.0, 2.7, 2.0), [(3100, 8.0, 2.5), (7200, 4.0, 3.0)], "Knowles FK-30985 Typical (IEC 711, 1 Vrms)", 0.0, 24.0),
     ("Knowles TWFK-30017 (Dual Mid/High BA)", "knowles_twfk_30017", "Knowles", "Tweeter", DriverType.BA,
-     124.5, 11.5, 1.4, 3400, 2.6, 30.0, 260, 17000, (5.0, 2.7, 3.9), [(3400, 7.0, 2.4), (9500, 6.5, 2.8)], "Knowles TWFK-30017-000 Datasheet (IEC 711, 1 Vrms)", 0.0, 19.5),
+     120.5, 25.0, 5.62, 3400, 2.6, 0.0, 20, 17000, (5.00, 2.73, 3.86), [(3400, 7.0, 2.4), (9500, 6.5, 2.8)], "Knowles TWFK-30017 Typical (IEC 711, 1 Vrms)", 2.0, 43.0),
     ("Knowles GK-31732 (3-BA Hybrid Package)", "knowles_gk_31732", "Knowles", "Full", DriverType.BA,
-     128.0, 12.0, 2.0, 2200, 2.2, 26.0, 22, 18000, (9.5, 7.2, 5.2), [(2200, 5.5, 2.0), (9200, 5.0, 2.6)], "Knowles GK-31732 (CI+TWFK) Typical (IEC 711, 1 Vrms)", 3.0, 22.0),
+     128.0, 11.0, 2.0, 2200, 2.2, 26.0, 22, 18000, (9.46, 7.18, 6.94), [(2200, 5.5, 2.0), (9200, 5.0, 2.6)], "Knowles GK-31732 (CI+TWFK) Typical (IEC 711, 1 Vrms)", 3.0, 22.0),
     ("Knowles RAN-62462 (Full-Range BA)", "knowles_ran_62462", "Knowles", "Full", DriverType.BA,
      123.5, 14.0, 1.8, 2500, 2.4, 32.0, 60, 9500, (6.0, 4.0, 2.8), [(2500, 6.5, 2.2), (6500, 3.5, 2.8)], "Knowles RAN-62462 Typical (IEC 711, 1 Vrms)", 1.0, 22.0),
     ("Knowles RAF-32873 (Mid/High BA)", "knowles_raf_32873", "Knowles", "Mid", DriverType.BA,
@@ -646,7 +525,7 @@ _EXTRA_SPECS = [
     ("Knowles RAD-33518 (Super-Tweeter BA)", "knowles_rad_33518", "Knowles", "Super-Tweeter", DriverType.BA,
      117.5, 9.0, 0.65, 7800, 2.9, 24.0, 2800, 22000, (4.8, 2.6, 1.9), [(7800, 5.5, 2.6), (13800, 6.0, 3.0)], "Knowles RAD-33518 Typical (IEC 711, 1 Vrms)", 0.0, 14.0),
 
-    # Sonion (18 more -> 22 total including 38D1XJ, 2389, EST65DA01, EST65QB02, EST65DB01)
+    # Sonion
     ("Sonion 38D2XJ (Vented Dual Woofer BA)", "sonion_38d2xj", "Sonion", "Woofer", DriverType.BA,
      136.5, 7.0, 1.5, 1050, 1.9, 22.0, 20, 1350, (7.87, 5.60, 4.09), [(1050, 4.0, 1.9)], "Sonion 38D2XJ AcuPass Typical (IEC 711, 1 Vrms)", 4.5, 11.5),
     ("Sonion 33AP007 (AcuPass Woofer BA)", "sonion_33ap007", "Sonion", "Woofer", DriverType.BA,
@@ -684,7 +563,7 @@ _EXTRA_SPECS = [
     ("Sonion 44A005 (High-Output Dual Mid)", "sonion_44a005", "Sonion", "Mid", DriverType.BA,
      131.0, 7.2, 1.5, 2100, 2.2, 24.0, 55, 6200, (7.0, 4.9, 4.5), [(2100, 6.5, 2.2)], "Sonion 44A005 Typical (IEC 711, 1 Vrms)", 1.0, 13.5),
 
-    # Bellsing (8)
+    # Bellsing
     ("Bellsing 10013 (Woofer BA)", "bellsing_10013", "Bellsing", "Woofer", DriverType.BA,
      131.0, 24.0, 6.5, 2000, 2.3, 72.0, 24, 2500, (9.4, 7.1, 4.1), [(2000, 7.0, 2.2)], "Bellsing 10013 Typical (IEC 711, 1 Vrms)", 1.5, 62.0),
     ("Bellsing 22955 (Woofer BA)", "bellsing_22955", "Bellsing", "Woofer", DriverType.BA,
@@ -702,7 +581,7 @@ _EXTRA_SPECS = [
     ("Bellsing 31736 (Dual Tweeter BA)", "bellsing_31736", "Bellsing", "Tweeter", DriverType.BA,
      121.5, 4.8, 0.55, 6400, 2.9, 22.0, 2100, 19000, (5.0, 2.7, 3.9), [(4700, 6.5, 2.6), (11200, 5.5, 2.8)], "Bellsing 31736 Typical (IEC 711, 1 Vrms)", 0.0, 7.5),
 
-    # Langzhisheng (8)
+    # Langzhisheng
     ("Langzhisheng LS HVDEC-31618 (Dual Woofer BA)", "langzhisheng_hvdec_31618", "Langzhisheng", "Woofer", DriverType.BA,
      141.5, 9.2, 5.0, 1700, 2.2, 52.0, 20, 2250, (9.47, 7.18, 5.80), [(1700, 6.5, 2.1)], "Langzhisheng LS HVDEC-31618 Typical (IEC 711, 1 Vrms)", 2.5, 46.0),
     ("Langzhisheng LS EJ-30029 (Woofer/Low-Mid BA)", "langzhisheng_ej_30029", "Langzhisheng", "Woofer", DriverType.BA,
@@ -720,7 +599,7 @@ _EXTRA_SPECS = [
     ("Langzhisheng LS ECGK-41716 (4-BA Quad Full-Range)", "langzhisheng_ecgk_41716", "Langzhisheng", "Full", DriverType.BA,
      129.0, 11.0, 1.9, 2150, 2.2, 26.0, 20, 18500, (9.5, 7.2, 5.8), [(2150, 5.5, 2.0), (9400, 5.0, 2.6)], "Langzhisheng LS ECGK-41716 Typical (IEC 711, 1 Vrms)", 3.0, 21.0),
 
-    # Dynamic Diaphragm Variants (10 more -> 12 total)
+    # Dynamic Diaphragm Variants
     ("10mm DLC Dynamic (DD)", "dd_10mm_dlc", "Generic", "Full", DriverType.DD,
      107.5, 24.0, 0.14, 82, 1.35, 11.0, 20, 7800, (10.0, 10.0, 4.8), [(2850, 4.5, 2.1), (8200, 3.5, 2.8)], "10mm DLC DD Typical (IEC 711, 1 Vrms)", 2.8, 25.0),
     ("10mm CNT Dynamic (DD)", "dd_10mm_cnt", "Generic", "Full", DriverType.DD,
@@ -742,7 +621,7 @@ _EXTRA_SPECS = [
     ("6mm Micro Dynamic (DD)", "dd_6mm_micro", "Generic", "Full", DriverType.DD,
      101.5, 16.0, 0.08, 165, 1.2, 6.0, 35, 9500, (6.0, 6.0, 3.6), [(3200, 5.0, 2.2), (9000, 4.0, 2.8)], "6mm Micro DD Typical (IEC 711, 1 Vrms)", 1.5, 16.5),
 
-    # Planar & Micro-Planar (4 more -> 5 total)
+    # Planar & Micro-Planar
     ("14.5mm Full-Range Planar", "planar_14_5mm", "Generic", "Full", DriverType.PLANAR,
      104.5, 16.0, 0.05, 400, 0.8, 1.4, 20, 24000, (14.5, 14.5, 3.6), [(2950, 4.5, 2.1), (8800, 4.0, 2.6)], "14.5mm Full-Range Planar Typical (IEC 711, 1 Vrms)", 2.0, 16.0),
     ("12mm Compact Planar", "planar_12mm", "Generic", "Full", DriverType.PLANAR,
@@ -752,7 +631,7 @@ _EXTRA_SPECS = [
     ("6mm Micro-Planar (SPD)", "micro_planar_6mm", "Generic", "Tweeter", DriverType.PLANAR,
      105.0, 16.0, 0.04, 1200, 0.9, 1.2, 1500, 24000, (6.2, 6.2, 2.4), [(4500, 3.5, 2.0), (12000, 4.5, 2.4)], "6mm Micro-Planar Typical (IEC 711, 1 Vrms)", 0.0, 16.0),
 
-    # Bone Conduction (3 total)
+    # Bone Conduction
     ("10mm Magnetic Coil BCD (Low/Mid)", "bcd_10mm_coil", "Generic", "Woofer", DriverType.BCD,
      100.0, 18.0, 0.25, 280, 1.6, 12.0, 60, 2200, (10.0, 10.0, 3.2), [(280, 4.5, 1.7), (900, 3.5, 2.0)], "10mm Magnetic Coil BCD Typical (1 Vrms)", 2.0, 19.5),
     ("Piezo Multi-Layer BCD (Mid/High)", "bcd_piezo_multilayer", "Generic", "Mid", DriverType.BCD,
@@ -765,10 +644,49 @@ for _row in _EXTRA_SPECS:
     _k, _spec = _make_driver(*_row)
     DRIVER_PRESETS[_k] = _spec
 
+# Presets for which only some values could be confirmed: what is confirmed, and where.
+_KNOWLES_PDF = "https://www.knowles.com/docs/default-source/model-downloads/{}-000.pdf"
+_PARTIAL: dict[str, tuple[str, str]] = {
+    "Knowles TWFK-30017 (Dual Mid/High BA)": (
+        "寸法・直流抵抗・500 Hzと1 kHzのインピーダンスは公式値。感度は2 ccカプラーの公式値から換算、周波数特性は推定。",
+        _KNOWLES_PDF.format("TWFK-30017"),
+    ),
+    "Knowles FK-23451 (Mid/High BA)": (
+        "寸法・直流抵抗・500 Hzと1 kHzのインピーダンスは公式値。感度は2 ccカプラーの公式値から換算、周波数特性は推定。",
+        _KNOWLES_PDF.format("FK-23451"),
+    ),
+    "Knowles DTEC-30265 (Dual Woofer BA)": (
+        "寸法・直流抵抗・インダクタンス・500 Hzのインピーダンスは公式値。感度と周波数特性は推定。",
+        _KNOWLES_PDF.format("DTEC-30265"),
+    ),
+    "Knowles DTEC-31118 (Dual Woofer BA)": ("寸法は販売店（Mouser）の掲載値。ほかはすべて推定。", ""),
+    "Knowles GK-31732 (3-BA Hybrid Package)": ("寸法は販売店（DigiKey）の掲載値。ほかはすべて推定。", ""),
+}
+_EST_NOTE = "昇圧トランスの寸法は未登録。インピーダンスも推定。"
+_EST_ASSUMED_NOTE = "昇圧トランスはEST65DB01と共通と仮定した寸法（未確認）。インピーダンスも推定。"
+
+for _k, _spec in DRIVER_PRESETS.items():
+    _spec.data_status = DATA_STATUS_PARTIAL if _k in _PARTIAL else DATA_STATUS_ESTIMATED
+    _est_note = _EST_ASSUMED_NOTE if _spec.transformer_size_mm else _EST_NOTE
+    _spec.data_note, _spec.data_url = _PARTIAL.get(_k, (_est_note if _spec.needs_step_up_transformer else "", ""))
+    # A curve that could not be traced to a datasheet must not be labelled as one.
+    _spec.fr_source = _spec.fr_source.replace("-000 Datasheet", " Typical").replace("Datasheet", "Typical")
+
+# Confirmed models come first in the lists.
+DRIVER_PRESETS = {**OFFICIAL_DRIVERS, **DRIVER_PRESETS}
+
+# Names used before a correction.
+_RENAMED = {"Knowles SR-32453 (Tweeter BA)": "Knowles SR-32453 (Full-Range BA)"}
+
 
 def list_driver_preset_names() -> list[str]:
     """Return all available driver preset names."""
     return list(DRIVER_PRESETS.keys())
+
+
+def is_driver_preset_name(name: str) -> bool:
+    """True if the name is, or used to be, a preset in the catalogue."""
+    return _RENAMED.get(name, name) in DRIVER_PRESETS
 
 
 def filter_driver_preset_names(category: str = "All", query: str = "") -> list[str]:
@@ -820,6 +738,7 @@ def filter_driver_preset_names(category: str = "All", query: str = "") -> list[s
 
 def get_driver_preset(name: str) -> DriverSpec:
     """Return a deep copy of the named driver preset."""
+    name = _RENAMED.get(name, name)
     if name not in DRIVER_PRESETS:
         raise KeyError(f"Unknown driver preset: {name}")
     return DRIVER_PRESETS[name].model_copy(deep=True)

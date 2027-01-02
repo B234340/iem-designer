@@ -8,7 +8,7 @@ PySide6 + OpenGL + OpenCASCADE (`gmsh`) + NumPy / SciPy / Pydantic + C++20 ネ�
 ### 1. 3D シェル & レイアウト（Fusion ライク UI）
 - **スムーズ CAD 読込**: OpenCASCADE (`gmsh`) による `.step` / `.stp` / `.stl` テッセレーション（日本語 `\X2\...\X0\` ソリッド名対応・同梱テンプレート `assets/templates/IEM.step` 自動ロード）。
 - **直感的な操作**: 右上 ViewCube・ドラッグ回転・パン・透視切替、右クリック / `M` キーでの 3 軸移動＆回転パネル。
-- **42 種ドライバのリアル 3D メッシュ**: Knowles / Sonion / Bellsing の BA、DD（背面ネオジムマグネット含む）、Planar、EST、BCD を形状反映して描画。
+- **88 種ドライバのリアル 3D メッシュ**: Knowles / Sonion / Bellsing の BA、DD（背面ネオジムマグネット含む）、Planar、EST、BCD を形状反映して描画。
 - **複数選択 & Way 管理**: `Ctrl + クリック` による複数選択、Way の共有・分離（`Merge A` / `Merge B` / `Direct`）、ドライバ隣接クラスタ配置。
 - **動的ポート分散 & 障害物回避音導管**: ノズル出力面（3D モデル平面クリック選択可）への動的ポート割り当て、障害物を避ける柔軟ベジェ曲線音導管。
 - **マルチ OBB 干渉判定 & 高速自動配置**: DD 背面マグネットや回転済み BA を含む精密な干渉チェックと、C++20 ネイティブカーネルによる位置・回転の全体最適化で、壁・ドライバ・音導管の干渉を避けつつ音導管を短くする自動配置。
