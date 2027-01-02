@@ -40,7 +40,9 @@ from .io_measurements import load_fr_file
 
 
 def _interp_pchip_logx(freqs: np.ndarray, x_pts: np.ndarray, y_pts: np.ndarray) -> np.ndarray:
-    """Smooth monotone-preserving PCHIP interpolation on a log10(freq) axis."""
+    """Smooth monotone-preserving PCHIP interpolation on a log10(freq) axis.
+
+    Outside the measured range the end values are held: the cubic end pieces diverge quickly."""
     lx = np.log10(np.asarray(x_pts, dtype=float))
     ly = np.asarray(y_pts, dtype=float)
     order = np.argsort(lx)
@@ -49,8 +51,8 @@ def _interp_pchip_logx(freqs: np.ndarray, x_pts: np.ndarray, y_pts: np.ndarray) 
     ly_u = ly[idx_u]
     if len(lx_u) < 2:
         return np.full_like(freqs, float(ly_u[0]), dtype=float)
-    interpolator = PchipInterpolator(lx_u, ly_u, extrapolate=True)
-    return np.asarray(interpolator(np.log10(freqs)), dtype=float)
+    interpolator = PchipInterpolator(lx_u, ly_u)
+    return np.asarray(interpolator(np.clip(np.log10(freqs), lx_u[0], lx_u[-1])), dtype=float)
 
 
 def _fast_hilbert_imag(x: np.ndarray) -> np.ndarray:

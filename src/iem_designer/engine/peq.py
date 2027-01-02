@@ -115,8 +115,10 @@ def fit_peq_to_target(
 def format_equalizer_apo(bands: list[PEQBand], preamp_db: float | None = None) -> str:
     """Format PEQ bands as Equalizer APO / AutoEQ compatible configuration text."""
     if preamp_db is None:
-        max_boost = max((b.gain_db for b in bands), default=0.0)
-        preamp_db = -max(max_boost, 0.0)
+        # Overlapping bands add up, so the headroom must cover the summed response
+        grid = np.concatenate([np.geomspace(10.0, 24000.0, 2048), [b.freq_hz for b in bands]])
+        max_boost = float(np.max(evaluate_peq_response_db(grid, bands)))
+        preamp_db = -float(np.ceil(max(max_boost, 0.0) * 100.0 - 1e-6)) / 100.0
 
     lines = [f"Preamp: {preamp_db:.2f} dB"]
     for idx, b in enumerate(bands, start=1):

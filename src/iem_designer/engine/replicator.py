@@ -1067,6 +1067,8 @@ def replicate_iem_from_fr(
                     optimize_bore_length=eff_opt_len,
                     optimize_bore_diameter=eff_opt_dia,
                     allowed_components=allowed,
+                    allow_virtual_gain=allow_virtual_gain,
+                    bore_diameter_max_mm=bore_diameter_max_mm,
                 )
                 def _n_res(vec):
                     _check_cancel(cancel_event)

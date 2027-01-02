@@ -121,7 +121,7 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
         if len(px_u) >= 2:
             logf = np.log10(freqs)
             mag_interp = np.maximum(
-                np.asarray(PchipInterpolator(px_u, py_u, extrapolate=True)(logf), dtype=float),
+                np.asarray(PchipInterpolator(px_u, py_u)(np.clip(logf, px_u[0], px_u[-1])), dtype=float),
                 0.5,
             )
             if len(freqs) >= 4:

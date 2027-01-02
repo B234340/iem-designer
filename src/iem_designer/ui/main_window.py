@@ -59,6 +59,13 @@ from .transform_panel import TransformOverlayWidget
 _MAX_HISTORY = 25
 
 
+class _Document:
+    """File identity of an opened project. Undo snapshots share it, so "Save As" updates them all."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path
+
+
 class MainWindow(QMainWindow):
     """Clean Fusion-faithful workbench with collapsible Inspector and Plot docks."""
 
@@ -66,9 +73,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.project: IEMProject = project or create_default_project()
         self.language: str = language
-        self._current_file: Optional[Path] = None
-        self._undo_stack: list[IEMProject] = []
-        self._redo_stack: list[IEMProject] = []
+        self._document = _Document()
+        self._undo_stack: list[tuple[IEMProject, _Document]] = []
+        self._redo_stack: list[tuple[IEMProject, _Document]] = []
         self._theme: str = "dark"
 
         self.setAcceptDrops(True)
@@ -751,8 +758,30 @@ class MainWindow(QMainWindow):
         for act, icon_name in getattr(self, "_tb_icon_actions", []):
             act.setIcon(make_icon(icon_name, icon_col, 18))
 
+    @property
+    def _current_file(self) -> Optional[Path]:
+        return self._document.path
+
+    def _snapshot(self) -> tuple[IEMProject, _Document]:
+        return self.project.model_copy(deep=True), self._document
+
+    def _open_document(self, project: IEMProject, path: Optional[Path] = None) -> None:
+        """Switch to another project; undo returns to the previous one and to its own file."""
+        self._push_undo()
+        self._document = _Document(path)
+        self._apply_project_no_history(project)
+        self._refresh_title()
+
+    def _restore_snapshot(self, snapshot: tuple[IEMProject, _Document]) -> None:
+        project, self._document = snapshot
+        self._apply_project_no_history(project)
+        self._refresh_title()
+
+    def _refresh_title(self) -> None:
+        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+
     def _push_undo(self) -> None:
-        self._undo_stack.append(self.project.model_copy(deep=True))
+        self._undo_stack.append(self._snapshot())
         if len(self._undo_stack) > _MAX_HISTORY:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -762,20 +791,20 @@ class MainWindow(QMainWindow):
     def undo_project(self) -> None:
         if not self._undo_stack:
             return
-        self._redo_stack.append(self.project.model_copy(deep=True))
+        self._redo_stack.append(self._snapshot())
         prev = self._undo_stack.pop()
         self.act_tb_undo.setEnabled(bool(self._undo_stack))
         self.act_tb_redo.setEnabled(True)
-        self._apply_project_no_history(prev)
+        self._restore_snapshot(prev)
 
     def redo_project(self) -> None:
         if not self._redo_stack:
             return
-        self._undo_stack.append(self.project.model_copy(deep=True))
+        self._undo_stack.append(self._snapshot())
         nxt = self._redo_stack.pop()
         self.act_tb_undo.setEnabled(True)
         self.act_tb_redo.setEnabled(bool(self._redo_stack))
-        self._apply_project_no_history(nxt)
+        self._restore_snapshot(nxt)
 
     def _on_browser_channels_selected(self, rows: list[int]) -> None:
         ids = [self.project.channels[r].id for r in rows if 0 <= r < len(self.project.channels)]
@@ -889,10 +918,7 @@ class MainWindow(QMainWindow):
 
         if name_lower.endswith(".iem.json") or suffix == ".json":
             proj = IEMProject.load_json(p)
-            self._current_file = p
-            self._push_undo()
-            self._apply_project_no_history(proj)
-            self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+            self._open_document(proj, p)
             return "project"
 
         if suffix in {".step", ".stp", ".stl"}:
@@ -972,18 +998,10 @@ class MainWindow(QMainWindow):
         )
 
     def _load_preset_project(self, preset_name: str) -> None:
-        self._current_file = None
-        self._push_undo()
-        proj = create_iem_preset(preset_name)
-        self._apply_project_no_history(proj)
-        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+        self._open_document(create_iem_preset(preset_name))
 
     def _new_project(self) -> None:
-        self._current_file = None
-        self._push_undo()
-        proj = create_default_project()
-        self._apply_project_no_history(proj)
-        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+        self._open_document(create_default_project())
 
     def _open_project(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -996,10 +1014,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Open Failed", f"Failed to load project:\n{exc}")
             return
-        self._current_file = Path(path)
-        self._push_undo()
-        self._apply_project_no_history(proj)
-        self.setWindowTitle(f"IEM Designer v{__version__} — {self.project.name}")
+        self._open_document(proj, Path(path))
 
     def _save_project(self) -> None:
         if self._current_file is None:
@@ -1014,8 +1029,8 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self._current_file = Path(path)
-        self.project.save_json(self._current_file)
+        self.project.save_json(path)
+        self._document.path = Path(path)
         self.statusBar().showMessage(f"Saved: {self._current_file}", 3000)
 
     def _quick_export_spice(self) -> None:

@@ -14,10 +14,34 @@ _CAD_MEM_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _MAX_CAD_MEM_CACHE = 16
 
 
+_FREQ_HEADER_RE = re.compile(r"freq|\bhz\b", re.IGNORECASE)
+_PHASE_RE = re.compile(r"phase|deg", re.IGNORECASE)
+_DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
+
+
+def _split_row(line: str) -> list[str]:
+    """Split a data row, reading `80,5` as 80.5 when another character separates the columns."""
+    if "," in line and "." not in line:
+        cols = [c for c in re.split(r"[;\s]+", line) if c]
+        if len(cols) >= 2 and all(re.fullmatch(r"[+-]?\d+(,\d+)?([eE][+-]?\d+)?", c) for c in cols):
+            return [_DECIMAL_COMMA_RE.sub(".", c) for c in cols]
+    return [p for p in _SPLIT_RE.split(line) if p]
+
+
+def _phase_column(header: str) -> Optional[int]:
+    """Index of the phase column named in a header row, or None when there is none."""
+    names = [c.strip() for c in re.split(r"[,;\t]", header.lstrip("*#;/ ")) if c.strip()]
+    if len(names) < 2:  # space-separated header such as `* Freq(Hz) SPL(dB) Phase(degrees)`
+        names = header.lstrip("*#;/ ").split()
+    return next((i for i, name in enumerate(names) if i >= 2 and _PHASE_RE.search(name)), None)
+
+
 def load_fr_file(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Load frequency-response (or impedance) data from REW, AutoEQ, CSV, or TSV.
 
     Skips comment lines (`*`, `#`) and non-numeric header lines automatically.
+    The third column is taken as phase unless a header row names the columns without a phase
+    (AutoEQ results: `frequency,raw,error,...`).
     Returns `(freqs, values_db_or_ohm, phase_deg_or_none)`.
     """
     file_path = Path(path)
@@ -25,13 +49,20 @@ def load_fr_file(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray, Option
     values: list[float] = []
     phases: list[float] = []
     has_phase = False
+    phase_col: Optional[int] = 2
 
     with file_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for raw_line in fh:
             line = raw_line.strip()
-            if not line or line.startswith(("*", "#", ";", "//")):
+            is_comment = line.startswith(("*", "#", ";", "//"))
+            if not freqs and _FREQ_HEADER_RE.search(line) and (is_comment or not line[:1].isdigit()):
+                # Comments may mention "Hz" in prose: they can confirm a phase column, not rule it out
+                found = _phase_column(line)
+                if found is not None or not is_comment:
+                    phase_col = found
+            if not line or is_comment:
                 continue
-            parts = [p for p in _SPLIT_RE.split(line) if p]
+            parts = _split_row(line)
             if len(parts) < 2:
                 continue
             try:
@@ -43,9 +74,9 @@ def load_fr_file(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray, Option
                 continue
             freqs.append(f)
             values.append(v)
-            if len(parts) >= 3:
+            if phase_col is not None and len(parts) > phase_col:
                 try:
-                    phases.append(float(parts[2]))
+                    phases.append(float(parts[phase_col]))
                     has_phase = True
                 except ValueError:
                     phases.append(0.0)
@@ -97,6 +128,58 @@ def smooth_fr(freqs: np.ndarray, db: np.ndarray, fraction: int = 12) -> np.ndarr
     return np.interp(logf, grid_logf, smoothed_grid)
 
 
+def _index_triangles(tris: np.ndarray, crease_deg: float = 30.0) -> dict:
+    """Convert loose STL triangles `(M, 3, 3)` to an indexed mesh with crisp creases.
+
+    Corners are merged across edges flatter than `crease_deg`, so smooth areas share normals while
+    sharp edges keep separate vertices.
+    """
+    cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    area = np.linalg.norm(cross, axis=1)
+    tris, cross, area = tris[area > 1e-12], cross[area > 1e-12], area[area > 1e-12]
+    if len(tris) == 0:
+        return {}
+    unit = cross / area[:, None]
+    corners = tris.reshape(-1, 3)
+    _, pos_id = np.unique(np.round(corners, 5), axis=0, return_inverse=True)
+    pos_id = pos_id.reshape(-1)
+
+    # Edges shared by exactly two faces are smooth or creased; group corners across smooth ones
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n_corner = len(corners)
+    c_idx = np.arange(n_corner).reshape(-1, 3)
+    start, end = c_idx.reshape(-1), np.roll(c_idx, -1, axis=1).reshape(-1)
+    lo, hi = np.minimum(pos_id[start], pos_id[end]), np.maximum(pos_id[start], pos_id[end])
+    key = lo.astype(np.int64) * (int(pos_id.max()) + 1) + hi
+    order = np.argsort(key, kind="stable")
+    same = key[order][1:] == key[order][:-1]
+    e0, e1 = order[:-1][same], order[1:][same]
+    cos = np.sum(unit[e0 // 3] * unit[e1 // 3], axis=1)
+    smooth = cos >= np.cos(np.deg2rad(crease_deg))
+    s0, s1 = e0[smooth], e1[smooth]
+    flip = pos_id[start[s0]] != pos_id[start[s1]]
+    a = np.concatenate([start[s0], end[s0]])
+    b = np.concatenate([np.where(flip, end[s1], start[s1]), np.where(flip, start[s1], end[s1])])
+    graph = coo_matrix((np.ones(len(a), dtype=np.int8), (a, b)), shape=(n_corner, n_corner))
+    n_vert, vert_id = connected_components(graph, directed=False)
+
+    vertices = np.zeros((n_vert, 3))
+    vertices[vert_id] = corners
+    normals = np.zeros((n_vert, 3))
+    np.add.at(normals, vert_id, np.repeat(cross, 3, axis=0))
+    length = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.where(length > 1e-12, normals / np.maximum(length, 1e-12), [0.0, 0.0, 1.0])
+    sharp = e0[~smooth]
+    return {
+        "mesh_vertices": vertices.astype(np.float32),
+        "mesh_normals": normals.astype(np.float32),
+        "mesh_faces": vert_id.reshape(-1, 3).astype(np.uint32),
+        "feature_edges": np.stack([corners[start[sharp]], corners[end[sharp]]], axis=1).astype(np.float32),
+    }
+
+
 def load_stl_summary(path: Union[str, Path], max_sample_triangles: int = 2500) -> dict:
     """Parse an ASCII or Binary STL file using only stdlib + numpy.
 
@@ -109,6 +192,8 @@ def load_stl_summary(path: Union[str, Path], max_sample_triangles: int = 2500) -
         - `dimensions_mm`: [dx, dy, dz] in mm
         - `center_mm`: [cx, cy, cz] in mm
         - `sample_vertices`: ndarray of shape (M, 3, 3) for lightweight 2D projection views
+        - `mesh_vertices`, `mesh_normals`, `mesh_faces`, `feature_edges`: full indexed mesh, same
+          layout as the STEP loader, for wall checks, auto placement and 3D rendering
     """
     file_path = Path(path)
     data = file_path.read_bytes()
@@ -175,6 +260,7 @@ def load_stl_summary(path: Union[str, Path], max_sample_triangles: int = 2500) -
         "sample_vertices": sample_verts,
         "sample_points": sample_verts.reshape(-1, 3),
         "surface_triangles": sample_verts[: min(len(sample_verts), 1800)],
+        **_index_triangles(verts),
     }
 
 
