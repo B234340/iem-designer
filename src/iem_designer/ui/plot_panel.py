@@ -4,7 +4,7 @@ from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -64,6 +64,11 @@ class PlotPanel(QWidget):
     """Two-panel plot with switchable modes for FR/Error/Acoustic and Z/Group Delay."""
 
     cursor_readout = Signal(str)
+    peak_edit_toggled = Signal(bool)
+    peak_selected = Signal(int)
+    peak_edit_dragged = Signal(int, float, float)
+    region_edit_toggled = Signal(bool)
+    region_bounds_changed = Signal(float, float)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -76,6 +81,13 @@ class PlotPanel(QWidget):
         self._snapshot_a: Optional[SimulationResult] = None
         self._tolerance_res: Optional[ToleranceResult] = None
         self._sweep_overlays: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._peak_edit_active: bool = False
+        self._detected_peaks: list = []
+        self._peak_edits: dict[int, object] = {}
+        self._selected_peak_idx: int = -1
+        self._dragging_peak_idx: int = -1
+        self._region_edit_active: bool = False
+        self._updating_region_item: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -109,6 +121,22 @@ class PlotPanel(QWidget):
         self.btn_show_z.toggled.connect(self._on_toggle_z_plot)
         bar.addSpacing(4)
         bar.addWidget(self.btn_show_z)
+
+        self.btn_peak_edit = QPushButton("ピーク編集")
+        self.btn_peak_edit.setCheckable(True)
+        self.btn_peak_edit.setChecked(False)
+        self.btn_peak_edit.setToolTip("計算後FR上のピークをクリック選択・ドラッグ（横: 周波数移動 / 縦: 抑え込み）して再最適化します")
+        self.btn_peak_edit.toggled.connect(self._on_peak_edit_toggled)
+        bar.addSpacing(4)
+        bar.addWidget(self.btn_peak_edit)
+
+        self.btn_region_edit = QPushButton("区域編集")
+        self.btn_region_edit.setCheckable(True)
+        self.btn_region_edit.setChecked(False)
+        self.btn_region_edit.setToolTip("FRグラフ上で周波数帯域をドラッグ選択し、持ち上げ・押し下げして再最適化します")
+        self.btn_region_edit.toggled.connect(self._on_region_edit_toggled)
+        bar.addSpacing(4)
+        bar.addWidget(self.btn_region_edit)
 
         self.lbl_bot_mode = QLabel("Bottom Plot:")
         self.lbl_bot_mode.hide()
@@ -217,6 +245,29 @@ class PlotPanel(QWidget):
             self.tol_lower_curve, self.tol_upper_curve, brush=pg.mkBrush(56, 189, 248, 42)
         )
         self.fr_plot.addItem(self.tol_fill)
+        # Interactive FR peak sculpting overlays
+        self.sculpt_preview_curve = self.fr_plot.plot(
+            pen=pg.mkPen("#22d3ee", width=2.1, style=Qt.PenStyle.DashLine)
+        )
+        self.sculpt_preview_curve.hide()
+        self.peak_markers = pg.ScatterPlotItem(size=11, hoverable=True, symbol="o")
+        self.peak_markers.sigClicked.connect(self._on_peak_marker_clicked)
+        self.peak_markers.hide()
+        self.fr_plot.addItem(self.peak_markers)
+        self.peak_target_markers = pg.ScatterPlotItem(size=11, symbol="t1")
+        self.peak_target_markers.hide()
+        self.fr_plot.addItem(self.peak_target_markers)
+        self._peak_arrow_curves: list[pg.PlotDataItem] = []
+        self.region_selector = pg.LinearRegionItem(
+            values=[float(np.log10(200.0)), float(np.log10(1000.0))],
+            brush=pg.mkBrush(56, 189, 248, 45),
+            pen=pg.mkPen("#38bdf8", width=1.6),
+        )
+        self.region_selector.sigRegionChanged.connect(self._on_region_selector_changed)
+        self.region_selector.hide()
+        self.fr_plot.addItem(self.region_selector)
+        self._saved_region_items: list[pg.LinearRegionItem] = []
+        self.graphics.viewport().installEventFilter(self)
         self.z_total_curve = self.z_plot.plot(pen=pg.mkPen("#38bdf8", width=2.3))
         self.snap_a_z_curve = self.z_plot.plot(
             pen=pg.mkPen("#94a3b8", width=1.4, style=Qt.PenStyle.DashLine)
@@ -267,6 +318,212 @@ class PlotPanel(QWidget):
         if mask is None or (len(mask) >= 2 and mask[1]):
             self._fr_y_manual = True
 
+    def _on_peak_edit_toggled(self, active: bool) -> None:
+        self._peak_edit_active = bool(active)
+        if active and self.combo_top_mode.currentIndex() != 0:
+            self.combo_top_mode.setCurrentIndex(0)
+        self._refresh_peak_overlays()
+        self.peak_edit_toggled.emit(bool(active))
+
+    def _on_region_edit_toggled(self, active: bool) -> None:
+        self._region_edit_active = bool(active)
+        if active and self.combo_top_mode.currentIndex() != 0:
+            self.combo_top_mode.setCurrentIndex(0)
+        self.region_selector.setVisible(bool(active) and self.combo_top_mode.currentIndex() == 0)
+        self.region_edit_toggled.emit(bool(active))
+
+    def _on_region_selector_changed(self) -> None:
+        if self._updating_region_item or not self._region_edit_active:
+            return
+        lo, hi = self.region_selector.getRegion()
+        f_lo = float(np.clip(10.0 ** float(min(lo, hi)), 20.0, 20000.0))
+        f_hi = float(np.clip(10.0 ** float(max(lo, hi)), 20.0, 20000.0))
+        self.region_bounds_changed.emit(f_lo, f_hi)
+
+    def set_region_edit_state(
+        self,
+        active: bool,
+        f_low_hz: float,
+        f_high_hz: float,
+        saved_regions: list,
+        preview_freqs: Optional[np.ndarray],
+        preview_db: Optional[np.ndarray],
+    ) -> None:
+        """Update active LinearRegionItem, saved boost/cut overlays, and preview curve."""
+        self._region_edit_active = bool(active)
+        if self.btn_region_edit.isChecked() != self._region_edit_active:
+            self.btn_region_edit.blockSignals(True)
+            self.btn_region_edit.setChecked(self._region_edit_active)
+            self.btn_region_edit.blockSignals(False)
+        self._updating_region_item = True
+        lo = float(np.log10(np.clip(min(f_low_hz, f_high_hz), 20.0, 20000.0)))
+        hi = float(np.log10(np.clip(max(f_low_hz, f_high_hz), 20.0, 20000.0)))
+        self.region_selector.setRegion((lo, hi))
+        self._updating_region_item = False
+        self.region_selector.setVisible(self._region_edit_active and self.combo_top_mode.currentIndex() == 0)
+
+        for item in self._saved_region_items:
+            self.fr_plot.removeItem(item)
+        self._saved_region_items.clear()
+        if self.combo_top_mode.currentIndex() == 0:
+            for reg in saved_regions or []:
+                is_boost = float(reg.delta_db) >= 0.0
+                col = QColor(34, 197, 94, 34) if is_boost else QColor(244, 63, 94, 34)
+                pen = pg.mkPen("#22c55e" if is_boost else "#f43f5e", width=1.0, style=Qt.PenStyle.DotLine)
+                item = pg.LinearRegionItem(
+                    values=[
+                        float(np.log10(np.clip(min(reg.f_low_hz, reg.f_high_hz), 20.0, 20000.0))),
+                        float(np.log10(np.clip(max(reg.f_low_hz, reg.f_high_hz), 20.0, 20000.0))),
+                    ],
+                    brush=pg.mkBrush(col),
+                    pen=pen,
+                    movable=False,
+                )
+                self.fr_plot.addItem(item)
+                self._saved_region_items.append(item)
+
+        if (self._region_edit_active or self._peak_edit_active) and preview_freqs is not None and preview_db is not None and len(preview_freqs) == len(preview_db):
+            self.sculpt_preview_curve.setData(np.log10(np.maximum(preview_freqs, 1.0)), preview_db)
+            self.sculpt_preview_curve.show()
+        elif not (self._region_edit_active or self._peak_edit_active) or preview_db is None:
+            self.sculpt_preview_curve.clear()
+            self.sculpt_preview_curve.hide()
+
+    def _on_peak_marker_clicked(self, _plot, points) -> None:
+        if not self._peak_edit_active or not points:
+            return
+        idx = points[0].data()
+        if isinstance(idx, int):
+            self._selected_peak_idx = idx
+            self.peak_selected.emit(idx)
+
+    def set_peak_edit_state(
+        self,
+        active: bool,
+        peaks: list,
+        edits: dict,
+        selected_idx: int,
+        preview_freqs: Optional[np.ndarray],
+        preview_db: Optional[np.ndarray],
+    ) -> None:
+        """Update peak markers, edit target arrows, and sculpted target preview curve."""
+        self._peak_edit_active = bool(active)
+        if self.btn_peak_edit.isChecked() != self._peak_edit_active:
+            self.btn_peak_edit.blockSignals(True)
+            self.btn_peak_edit.setChecked(self._peak_edit_active)
+            self.btn_peak_edit.blockSignals(False)
+        self._detected_peaks = list(peaks or [])
+        self._peak_edits = dict(edits or {})
+        self._selected_peak_idx = int(selected_idx)
+        if active and preview_freqs is not None and preview_db is not None and len(preview_freqs) == len(preview_db):
+            self.sculpt_preview_curve.setData(np.log10(np.maximum(preview_freqs, 1.0)), preview_db)
+            self.sculpt_preview_curve.show()
+        else:
+            self.sculpt_preview_curve.clear()
+            self.sculpt_preview_curve.hide()
+        self._refresh_peak_overlays()
+
+    def _refresh_peak_overlays(self) -> None:
+        for item in self._peak_arrow_curves:
+            self.fr_plot.removeItem(item)
+        self._peak_arrow_curves.clear()
+        if not self._peak_edit_active or self.combo_top_mode.currentIndex() != 0 or not self._detected_peaks:
+            self.peak_markers.hide()
+            self.peak_target_markers.hide()
+            return
+
+        spots = []
+        tgt_spots = []
+        for idx, pk in enumerate(self._detected_peaks):
+            is_sel = idx == self._selected_peak_idx
+            is_ed = idx in self._peak_edits
+            brush = pg.mkBrush("#facc15") if is_sel else (pg.mkBrush("#22d3ee") if is_ed else pg.mkBrush("#fb7185"))
+            pen = pg.mkPen("#0f172a", width=1.6 if is_sel else 1.1)
+            spots.append({
+                "pos": (float(np.log10(max(pk.freq_hz, 1.0))), float(pk.spl_db)),
+                "size": 14 if is_sel else 11,
+                "brush": brush,
+                "pen": pen,
+                "data": idx,
+            })
+            if is_ed:
+                ed = self._peak_edits[idx]
+                x0 = float(np.log10(max(pk.freq_hz, 1.0)))
+                y0 = float(pk.spl_db)
+                x1 = float(np.log10(max(ed.target_freq_hz, 1.0)))
+                y1 = float(pk.spl_db + ed.delta_db)
+                tgt_spots.append({
+                    "pos": (x1, y1),
+                    "size": 12 if is_sel else 10,
+                    "brush": pg.mkBrush("#22d3ee"),
+                    "pen": pg.mkPen("#0f172a", width=1.2),
+                })
+                arrow = self.fr_plot.plot(
+                    [x0, x1],
+                    [y0, y1],
+                    pen=pg.mkPen("#22d3ee", width=1.5, style=Qt.PenStyle.DashLine),
+                )
+                self._peak_arrow_curves.append(arrow)
+
+        self.peak_markers.setData(spots)
+        self.peak_markers.show()
+        if tgt_spots:
+            self.peak_target_markers.setData(tgt_spots)
+            self.peak_target_markers.show()
+        else:
+            self.peak_target_markers.hide()
+
+    def _hit_test_peak(self, scene_pos, max_px: float = 18.0) -> int:
+        if not self._detected_peaks:
+            return -1
+        best_idx = -1
+        best_d2 = max_px * max_px
+        for idx, pk in enumerate(self._detected_peaks):
+            ed = self._peak_edits.get(idx)
+            fx = float(np.log10(max(ed.target_freq_hz if ed is not None else pk.freq_hz, 1.0)))
+            fy = float(pk.spl_db + (ed.delta_db if ed is not None else 0.0))
+            sp = self.fr_plot.vb.mapViewToScene(pg.Point(fx, fy))
+            dx = float(sp.x() - scene_pos.x())
+            dy = float(sp.y() - scene_pos.y())
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_idx = idx
+            elif ed is not None:
+                sp0 = self.fr_plot.vb.mapViewToScene(pg.Point(float(np.log10(max(pk.freq_hz, 1.0))), float(pk.spl_db)))
+                d2_0 = float(sp0.x() - scene_pos.x()) ** 2 + float(sp0.y() - scene_pos.y()) ** 2
+                if d2_0 <= best_d2:
+                    best_d2 = d2_0
+                    best_idx = idx
+        return best_idx
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.graphics.viewport() and self._peak_edit_active and self.combo_top_mode.currentIndex() == 0:
+            et = event.type()
+            if et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                scene_pos = self.graphics.mapToScene(event.position().toPoint())
+                if self.fr_plot.sceneBoundingRect().contains(scene_pos):
+                    hit = self._hit_test_peak(scene_pos)
+                    if hit >= 0:
+                        self._dragging_peak_idx = hit
+                        self._selected_peak_idx = hit
+                        self.peak_selected.emit(hit)
+                        self.fr_plot.vb.setMouseEnabled(x=False, y=False)
+                        return True
+            elif et == QEvent.Type.MouseMove and self._dragging_peak_idx >= 0:
+                scene_pos = self.graphics.mapToScene(event.position().toPoint())
+                mp = self.fr_plot.vb.mapSceneToView(scene_pos)
+                pk = self._detected_peaks[self._dragging_peak_idx]
+                new_freq = float(np.clip(10.0 ** float(mp.x()), 40.0, 18000.0))
+                new_delta = float(np.clip(float(mp.y()) - float(pk.spl_db), -18.0, 6.0))
+                self.peak_edit_dragged.emit(self._dragging_peak_idx, new_freq, new_delta)
+                return True
+            elif et == QEvent.Type.MouseButtonRelease and self._dragging_peak_idx >= 0:
+                self._dragging_peak_idx = -1
+                self.fr_plot.vb.setMouseEnabled(x=True, y=True)
+                return True
+        return super().eventFilter(obj, event)
+
     def _on_toggle_z_plot(self, show: bool) -> None:
         self.z_plot.setVisible(show)
         self.combo_bot_mode.setVisible(show)
@@ -274,6 +531,7 @@ class PlotPanel(QWidget):
         self.graphics.ci.layout.setRowStretchFactor(1, 2 if show else 0)
         self.phase_view.setVisible(show)
         self._update_phase_view()
+        self._refresh_peak_overlays()
         self._redraw()
 
     def _update_phase_view(self) -> None:
@@ -682,6 +940,7 @@ class PlotPanel(QWidget):
             self.z_legend.addItem(self.z_total_curve, f"CSD クリーン度: {csd.resonance_ringing_score_100:.0f}/100 (-45〜0 dB)")
 
         self._update_phase_view()
+        self._refresh_peak_overlays()
 
     def _on_mouse_moved(self, evt) -> None:
         if self._last_result is None or self._last_logf is None:

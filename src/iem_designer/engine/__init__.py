@@ -39,6 +39,15 @@ from .layout import (
 )
 from .measurement_capture import compute_lr_matching, deconvolve_sweep_to_fr, generate_log_sweep
 from .optimizer import OptimizationResult, optimize_crossover_to_target
+from .peak_sculpting import (
+    DetectedPeak,
+    PeakEditSpec,
+    PeakSculptResult,
+    RegionEditSpec,
+    build_sculpted_target_fr,
+    detect_fr_peaks,
+    reoptimize_for_peak_edits,
+)
 from .peq import PEQBand, evaluate_peq_response_db, fit_peq_to_target, format_equalizer_apo
 from .replicator import (
     ReplicationResult,
@@ -55,16 +64,22 @@ from .synthesizer import (
 )
 
 __all__ = [
+    "DetectedPeak",
     "LayoutAuditResult",
     "OptimizationResult",
     "PEQBand",
+    "PeakEditSpec",
+    "PeakSculptResult",
+    "RegionEditSpec",
     "ReplicationResult",
     "SimulationResult",
     "air_properties",
     "audit_driver_layout",
     "base_driver_response",
+    "build_sculpted_target_fr",
     "compute_target_error_stats",
     "coupler_load_admittance",
+    "detect_fr_peaks",
     "driver_impedance",
     "evaluate_acoustic_path",
     "evaluate_channel_circuit",
@@ -82,6 +97,7 @@ __all__ = [
     "load_step_summary",
     "load_stl_summary",
     "optimize_crossover_to_target",
+    "reoptimize_for_peak_edits",
     "replicate_iem_from_fr",
     "simulate_project",
     "smooth_fr",

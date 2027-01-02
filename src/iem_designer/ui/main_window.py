@@ -250,6 +250,13 @@ class MainWindow(QMainWindow):
         self._pending_bore_sync_id: Optional[str] = None
         self._layout_refresh_timer.timeout.connect(self._on_layout_refresh_timeout)
         self.plot_panel.cursor_readout.connect(self.statusBar().showMessage)
+        self.plot_panel.peak_edit_toggled.connect(self._on_peak_edit_toggled)
+        self.plot_panel.peak_selected.connect(self.optimize_panel.select_detected_peak)
+        self.plot_panel.peak_edit_dragged.connect(self.optimize_panel.apply_peak_drag)
+        self.optimize_panel.peak_preview_changed.connect(self.plot_panel.set_peak_edit_state)
+        self.plot_panel.region_edit_toggled.connect(self._on_region_edit_toggled)
+        self.plot_panel.region_bounds_changed.connect(self.optimize_panel.set_region_bounds_from_plot)
+        self.optimize_panel.region_preview_changed.connect(self.plot_panel.set_region_edit_state)
 
         self.set_language(self.language)
         self._sync_main_3d()
@@ -1034,6 +1041,24 @@ class MainWindow(QMainWindow):
 
         return "ignored"
 
+    def _on_peak_edit_toggled(self, active: bool) -> None:
+        self.optimize_panel.set_peak_edit_active(active)
+        if active:
+            self.plot_dock.show()
+            self._open_inspector_tab(1)
+            self.statusBar().showMessage(
+                "ピーク編集モード: グラフ上のピークをクリック選択・ドラッグ（横: 周波数移動 / 縦: 抑え込み）し、「編集ピークに合わせて再最適化」を押してください"
+            )
+
+    def _on_region_edit_toggled(self, active: bool) -> None:
+        self.optimize_panel.set_region_edit_active(active)
+        if active:
+            self.plot_dock.show()
+            self._open_inspector_tab(1)
+            self.statusBar().showMessage(
+                "区域編集モード: グラフ上の青帯をドラッグして周波数範囲を選び、持ち上げ(+dB)／押し下げ(-dB)して再最適化してください"
+            )
+
     def _on_project_mutated(self) -> None:
         self._record_auto_undo_if_needed()
         self.browser_tree.refresh()
@@ -1109,6 +1134,7 @@ class MainWindow(QMainWindow):
             stats = compute_target_error_stats(result.freqs, result.total_spl_db, target_db)
 
         self.measurement_panel.update_analysis(result, target_db, stats)
+        self.optimize_panel.set_simulation_result(result)
         self.main_3d_view.set_simulation_result(result)
         measurements = self.measurement_panel.get_measurements()
         peq_db = self.measurement_panel.get_peq_corrected_db()

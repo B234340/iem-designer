@@ -30,6 +30,14 @@ from iem_designer.engine.diagnostics import find_optimal_polarities
 from iem_designer.engine.exporters import export_bom_csv, export_spice_netlist
 from iem_designer.engine.io_measurements import load_fr_file
 from iem_designer.engine.optimizer import optimize_crossover_to_target
+from iem_designer.engine.peak_sculpting import (
+    DetectedPeak,
+    PeakEditSpec,
+    RegionEditSpec,
+    build_sculpted_target_fr,
+    detect_fr_peaks,
+    reoptimize_for_peak_edits,
+)
 from iem_designer.engine.replicator import (
     impedance_floor_note,
     OptimizationCancelled,
@@ -72,6 +80,8 @@ class OptimizePanel(QWidget):
 
     project_replaced = Signal(object)
     reference_loaded = Signal(str)
+    peak_preview_changed = Signal(bool, object, object, int, object, object)
+    region_preview_changed = Signal(bool, float, float, object, object, object)
 
     def __init__(
         self,
@@ -90,6 +100,16 @@ class OptimizePanel(QWidget):
         self._ref_path: Optional[str] = None
         self._worker: Optional[_OptWorker] = None
         self._cancel_event: Optional[threading.Event] = None
+        self._peak_edit_active: bool = False
+        self._last_sim_freqs: Optional[np.ndarray] = None
+        self._last_sim_db: Optional[np.ndarray] = None
+        self._detected_peaks: list[DetectedPeak] = []
+        self._peak_edits: dict[int, PeakEditSpec] = {}
+        self._selected_peak_idx: int = -1
+        self._updating_peak_ui: bool = False
+        self._region_edit_active: bool = False
+        self._saved_regions: list[RegionEditSpec] = []
+        self._updating_region_ui: bool = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -253,6 +273,104 @@ class OptimizePanel(QWidget):
         self.txt_recipe.setPlaceholderText("再現度スコア・レシピ (RLC / 音道 / ダンパー)...")
         rep_layout.addWidget(self.txt_recipe)
         layout.addWidget(rep_group)
+
+        # Interactive FR peak & region sculpting & re-optimization group
+        pk_group = QGroupBox("FR ピーク・区域編集 & 再最適化")
+        pk_form = QFormLayout(pk_group)
+        self.combo_peaks = QComboBox()
+        self.combo_peaks.currentIndexChanged.connect(self._on_peak_combo_changed)
+        pk_form.addRow("検出ピーク:", self.combo_peaks)
+
+        self.spin_peak_delta_db = QDoubleSpinBox()
+        self.spin_peak_delta_db.setRange(-18.0, 6.0)
+        self.spin_peak_delta_db.setSingleStep(0.5)
+        self.spin_peak_delta_db.setDecimals(1)
+        self.spin_peak_delta_db.setSuffix(" dB")
+        self.spin_peak_delta_db.valueChanged.connect(self._on_peak_spin_changed)
+        pk_form.addRow("抑え込み / 増減:", self.spin_peak_delta_db)
+
+        self.spin_peak_target_hz = QDoubleSpinBox()
+        self.spin_peak_target_hz.setRange(40.0, 18000.0)
+        self.spin_peak_target_hz.setSingleStep(50.0)
+        self.spin_peak_target_hz.setDecimals(0)
+        self.spin_peak_target_hz.setSuffix(" Hz")
+        self.spin_peak_target_hz.valueChanged.connect(self._on_peak_spin_changed)
+        pk_form.addRow("移動先周波数:", self.spin_peak_target_hz)
+
+        self.spin_peak_bw_oct = QDoubleSpinBox()
+        self.spin_peak_bw_oct.setRange(0.12, 0.85)
+        self.spin_peak_bw_oct.setSingleStep(0.05)
+        self.spin_peak_bw_oct.setDecimals(2)
+        self.spin_peak_bw_oct.setSuffix(" oct")
+        self.spin_peak_bw_oct.setValue(0.25)
+        self.spin_peak_bw_oct.valueChanged.connect(self._on_peak_spin_changed)
+        pk_form.addRow("影響幅 (FWHM):", self.spin_peak_bw_oct)
+
+        pk_btn_row = QHBoxLayout()
+        self.btn_peak_reset = QPushButton("このピークをリセット")
+        self.btn_peak_clear = QPushButton("全編集クリア")
+        self.btn_peak_reset.clicked.connect(self._reset_selected_peak)
+        self.btn_peak_clear.clicked.connect(self._clear_all_peak_edits)
+        pk_btn_row.addWidget(self.btn_peak_reset)
+        pk_btn_row.addWidget(self.btn_peak_clear)
+        pk_form.addRow(pk_btn_row)
+
+        self.btn_sculpt_reopt = QPushButton("編集内容に合わせて再最適化")
+        self.btn_sculpt_reopt.setToolTip("指定したピーク抑え込み・移動および区域の持ち上げ・押し下げに近づくようRLC・ダンパー・音道を再最適化します")
+        self.btn_sculpt_reopt.setEnabled(False)
+        self.btn_sculpt_reopt.clicked.connect(self._run_peak_sculpt_reopt)
+
+        # Region boost / cut controls
+        reg_range_row = QHBoxLayout()
+        self.spin_reg_low_hz = QDoubleSpinBox()
+        self.spin_reg_low_hz.setRange(20.0, 19500.0)
+        self.spin_reg_low_hz.setSingleStep(50.0)
+        self.spin_reg_low_hz.setDecimals(0)
+        self.spin_reg_low_hz.setSuffix(" Hz")
+        self.spin_reg_low_hz.setValue(200.0)
+        self.spin_reg_high_hz = QDoubleSpinBox()
+        self.spin_reg_high_hz.setRange(25.0, 20000.0)
+        self.spin_reg_high_hz.setSingleStep(50.0)
+        self.spin_reg_high_hz.setDecimals(0)
+        self.spin_reg_high_hz.setSuffix(" Hz")
+        self.spin_reg_high_hz.setValue(1000.0)
+        self.spin_reg_low_hz.valueChanged.connect(self._on_region_ui_changed)
+        self.spin_reg_high_hz.valueChanged.connect(self._on_region_ui_changed)
+        reg_range_row.addWidget(self.spin_reg_low_hz)
+        reg_range_row.addWidget(QLabel("〜"))
+        reg_range_row.addWidget(self.spin_reg_high_hz)
+        pk_form.addRow("区域範囲:", reg_range_row)
+
+        reg_db_row = QHBoxLayout()
+        self.spin_reg_delta_db = QDoubleSpinBox()
+        self.spin_reg_delta_db.setRange(-18.0, 18.0)
+        self.spin_reg_delta_db.setSingleStep(0.5)
+        self.spin_reg_delta_db.setDecimals(1)
+        self.spin_reg_delta_db.setSuffix(" dB")
+        self.spin_reg_delta_db.setValue(0.0)
+        self.spin_reg_delta_db.valueChanged.connect(self._on_region_ui_changed)
+        btn_reg_m3 = QPushButton("-3 dB")
+        btn_reg_p3 = QPushButton("+3 dB")
+        btn_reg_m3.clicked.connect(lambda: self.spin_reg_delta_db.setValue(-3.0))
+        btn_reg_p3.clicked.connect(lambda: self.spin_reg_delta_db.setValue(3.0))
+        reg_db_row.addWidget(self.spin_reg_delta_db, 1)
+        reg_db_row.addWidget(btn_reg_m3)
+        reg_db_row.addWidget(btn_reg_p3)
+        pk_form.addRow("区域 増減:", reg_db_row)
+
+        reg_list_row = QHBoxLayout()
+        self.btn_reg_add = QPushButton("この区域を追加")
+        self.combo_regions = QComboBox()
+        self.btn_reg_remove = QPushButton("削除")
+        self.btn_reg_add.clicked.connect(self._add_region_edit)
+        self.btn_reg_remove.clicked.connect(self._remove_selected_region_edit)
+        reg_list_row.addWidget(self.btn_reg_add)
+        reg_list_row.addWidget(self.combo_regions, 1)
+        reg_list_row.addWidget(self.btn_reg_remove)
+        pk_form.addRow("確定区域:", reg_list_row)
+
+        pk_form.addRow(self.btn_sculpt_reopt)
+        layout.addWidget(pk_group)
 
         # Live schematic group
         sch_group = QGroupBox("ライブ回路図")
@@ -559,6 +677,290 @@ class OptimizePanel(QWidget):
         from .workers import shutdown_worker
 
         shutdown_worker(self._worker, self._cancel_event, timeout_ms=3000)
+
+    def set_simulation_result(self, result) -> None:
+        """Refresh detected FR peaks from the latest simulation result."""
+        self._last_sim_freqs = np.asarray(result.freqs, dtype=float)
+        self._last_sim_db = np.asarray(result.total_spl_db, dtype=float)
+        peaks = detect_fr_peaks(self._last_sim_freqs, self._last_sim_db)
+        self._detected_peaks = peaks
+        # Clear edits whose source peak indices are no longer valid
+        self._peak_edits = {i: ed for i, ed in self._peak_edits.items() if 0 <= i < len(peaks)}
+        self._updating_peak_ui = True
+        self.combo_peaks.clear()
+        for idx, pk in enumerate(peaks):
+            f_txt = f"{pk.freq_hz / 1000.0:.2f} kHz" if pk.freq_hz >= 1000.0 else f"{pk.freq_hz:.0f} Hz"
+            self.combo_peaks.addItem(f"P{idx + 1}: {f_txt} ({pk.spl_db:.1f} dB)", idx)
+        if peaks:
+            if not (0 <= self._selected_peak_idx < len(peaks)):
+                self._selected_peak_idx = 0
+            self.combo_peaks.setCurrentIndex(self._selected_peak_idx)
+        else:
+            self._selected_peak_idx = -1
+        self._updating_peak_ui = False
+        self._sync_peak_spinboxes()
+        self._emit_peak_preview()
+
+    def set_peak_edit_active(self, active: bool) -> None:
+        self._peak_edit_active = bool(active)
+        self._emit_peak_preview()
+
+    def select_detected_peak(self, idx: int) -> None:
+        if 0 <= idx < len(self._detected_peaks):
+            self._selected_peak_idx = idx
+            self._updating_peak_ui = True
+            self.combo_peaks.setCurrentIndex(idx)
+            self._updating_peak_ui = False
+            self._sync_peak_spinboxes()
+            self._emit_peak_preview()
+
+    def apply_peak_drag(self, idx: int, new_freq_hz: float, new_delta_db: float) -> None:
+        if not (0 <= idx < len(self._detected_peaks)):
+            return
+        pk = self._detected_peaks[idx]
+        bw = self._peak_edits[idx].bandwidth_oct if idx in self._peak_edits else pk.bandwidth_oct
+        self._selected_peak_idx = idx
+        self._peak_edits[idx] = PeakEditSpec(
+            source_freq_hz=pk.freq_hz,
+            source_spl_db=pk.spl_db,
+            prominence_db=pk.prominence_db,
+            target_freq_hz=float(np.clip(new_freq_hz, 40.0, 18000.0)),
+            delta_db=float(np.clip(new_delta_db, -18.0, 6.0)),
+            bandwidth_oct=float(bw),
+        )
+        self._updating_peak_ui = True
+        self.combo_peaks.setCurrentIndex(idx)
+        self._updating_peak_ui = False
+        self._sync_peak_spinboxes()
+        self._emit_peak_preview()
+
+    def _on_peak_combo_changed(self, row: int) -> None:
+        if self._updating_peak_ui:
+            return
+        if 0 <= row < len(self._detected_peaks):
+            self._selected_peak_idx = row
+            self._sync_peak_spinboxes()
+            self._emit_peak_preview()
+
+    def _sync_peak_spinboxes(self) -> None:
+        has_pk = 0 <= self._selected_peak_idx < len(self._detected_peaks)
+        self._updating_peak_ui = True
+        for w in (self.spin_peak_delta_db, self.spin_peak_target_hz, self.spin_peak_bw_oct, self.btn_peak_reset):
+            w.setEnabled(has_pk)
+        if has_pk:
+            pk = self._detected_peaks[self._selected_peak_idx]
+            ed = self._peak_edits.get(self._selected_peak_idx)
+            self.spin_peak_delta_db.setValue(float(ed.delta_db) if ed is not None else 0.0)
+            self.spin_peak_target_hz.setValue(float(ed.target_freq_hz) if ed is not None else float(pk.freq_hz))
+            self.spin_peak_bw_oct.setValue(float(ed.bandwidth_oct) if ed is not None else float(pk.bandwidth_oct))
+        self._updating_peak_ui = False
+        self.btn_sculpt_reopt.setEnabled(bool(self._peak_edits))
+
+    def _on_peak_spin_changed(self) -> None:
+        if self._updating_peak_ui or not (0 <= self._selected_peak_idx < len(self._detected_peaks)):
+            return
+        pk = self._detected_peaks[self._selected_peak_idx]
+        d_db = float(self.spin_peak_delta_db.value())
+        t_hz = float(self.spin_peak_target_hz.value())
+        bw = float(self.spin_peak_bw_oct.value())
+        if abs(d_db) < 1e-4 and abs(np.log2(max(t_hz, 20.0) / max(pk.freq_hz, 20.0))) < 1e-3:
+            self._peak_edits.pop(self._selected_peak_idx, None)
+        else:
+            self._peak_edits[self._selected_peak_idx] = PeakEditSpec(
+                source_freq_hz=pk.freq_hz,
+                source_spl_db=pk.spl_db,
+                prominence_db=pk.prominence_db,
+                target_freq_hz=t_hz,
+                delta_db=d_db,
+                bandwidth_oct=bw,
+            )
+        self.btn_sculpt_reopt.setEnabled(bool(self._peak_edits))
+        self._emit_peak_preview()
+
+    def _reset_selected_peak(self) -> None:
+        self._peak_edits.pop(self._selected_peak_idx, None)
+        self._sync_peak_spinboxes()
+        self._emit_peak_preview()
+
+    def _effective_region_edits(self) -> list[RegionEditSpec]:
+        regs = list(self._saved_regions)
+        d_db = float(self.spin_reg_delta_db.value())
+        if abs(d_db) >= 1e-4:
+            f_lo = min(float(self.spin_reg_low_hz.value()), float(self.spin_reg_high_hz.value()))
+            f_hi = max(float(self.spin_reg_low_hz.value()), float(self.spin_reg_high_hz.value()))
+            regs.append(RegionEditSpec(f_low_hz=f_lo, f_high_hz=max(f_hi, f_lo * 1.02), delta_db=d_db))
+        return regs
+
+    def _update_sculpt_button_state(self) -> None:
+        self.btn_sculpt_reopt.setEnabled(bool(self._peak_edits or self._effective_region_edits()))
+
+    def set_region_edit_active(self, active: bool) -> None:
+        self._region_edit_active = bool(active)
+        self._emit_peak_preview()
+
+    def set_region_bounds_from_plot(self, f_low_hz: float, f_high_hz: float) -> None:
+        self._updating_region_ui = True
+        self.spin_reg_low_hz.setValue(float(np.clip(min(f_low_hz, f_high_hz), 20.0, 19500.0)))
+        self.spin_reg_high_hz.setValue(float(np.clip(max(f_low_hz, f_high_hz), 25.0, 20000.0)))
+        self._updating_region_ui = False
+        self._update_sculpt_button_state()
+        self._emit_peak_preview()
+
+    def _on_region_ui_changed(self) -> None:
+        if self._updating_region_ui:
+            return
+        self._update_sculpt_button_state()
+        self._emit_peak_preview()
+
+    def _refresh_region_combo(self) -> None:
+        self.combo_regions.clear()
+        for idx, reg in enumerate(self._saved_regions, start=1):
+            self.combo_regions.addItem(f"R{idx}: {reg.f_low_hz:.0f}–{reg.f_high_hz:.0f}Hz ({reg.delta_db:+.1f}dB)")
+        self.btn_reg_remove.setEnabled(bool(self._saved_regions))
+
+    def _add_region_edit(self) -> None:
+        d_db = float(self.spin_reg_delta_db.value())
+        if abs(d_db) < 1e-4:
+            self.lbl_status.setText("区域の増減 (dB) を 0 以外に設定してから追加してください。")
+            return
+        f_lo = min(float(self.spin_reg_low_hz.value()), float(self.spin_reg_high_hz.value()))
+        f_hi = max(float(self.spin_reg_low_hz.value()), float(self.spin_reg_high_hz.value()))
+        self._saved_regions.append(RegionEditSpec(f_low_hz=f_lo, f_high_hz=max(f_hi, f_lo * 1.02), delta_db=d_db))
+        self._updating_region_ui = True
+        self.spin_reg_delta_db.setValue(0.0)
+        self._updating_region_ui = False
+        self._refresh_region_combo()
+        self._update_sculpt_button_state()
+        self._emit_peak_preview()
+
+    def _remove_selected_region_edit(self) -> None:
+        idx = self.combo_regions.currentIndex()
+        if 0 <= idx < len(self._saved_regions):
+            self._saved_regions.pop(idx)
+            self._refresh_region_combo()
+            self._update_sculpt_button_state()
+            self._emit_peak_preview()
+
+    def _clear_all_peak_edits(self) -> None:
+        self._peak_edits.clear()
+        self._saved_regions.clear()
+        self._updating_region_ui = True
+        self.spin_reg_delta_db.setValue(0.0)
+        self._updating_region_ui = False
+        self._refresh_region_combo()
+        self._sync_peak_spinboxes()
+        self._emit_peak_preview()
+
+    def _emit_peak_preview(self) -> None:
+        reg_list = self._effective_region_edits()
+        preview_db = None
+        if (
+            (self._peak_edit_active or self._region_edit_active)
+            and (self._peak_edits or reg_list)
+            and self._last_sim_freqs is not None
+            and self._last_sim_db is not None
+        ):
+            preview_db = build_sculpted_target_fr(
+                self._last_sim_freqs,
+                self._last_sim_db,
+                list(self._peak_edits.values()),
+                region_edits=reg_list,
+            )
+        self._update_sculpt_button_state()
+        self.peak_preview_changed.emit(
+            self._peak_edit_active,
+            list(self._detected_peaks),
+            dict(self._peak_edits),
+            self._selected_peak_idx,
+            self._last_sim_freqs,
+            preview_db,
+        )
+        self.region_preview_changed.emit(
+            self._region_edit_active,
+            float(self.spin_reg_low_hz.value()),
+            float(self.spin_reg_high_hz.value()),
+            list(self._saved_regions),
+            self._last_sim_freqs,
+            preview_db,
+        )
+
+    def _run_peak_sculpt_reopt(self) -> None:
+        edits = list(self._peak_edits.values())
+        regions = self._effective_region_edits()
+        if not edits and not regions:
+            self.lbl_status.setText("編集されたピークまたは区域がありません。")
+            return
+        snap = self._current_snap()
+        opt_bores = self.chk_rep_bores.isChecked()
+        opt_dampers = self.chk_rep_dampers.isChecked()
+        phase_focus = self.chk_phase_focus.isChecked()
+        comp = self.chk_rep_comprehensive.isChecked()
+        use_3d_codesign = self.chk_rep_3d_codesign.isChecked()
+        allowed_comps = self._selected_rep_components()
+        min_z = float(self.spin_min_z.value())
+        shell_summary = self._get_shell_summary() if self._get_shell_summary is not None else None
+        proj_copy = self._project.model_copy(deep=True)
+        self._backup_project = self._project.model_copy(deep=True)
+        self.btn_undo.setEnabled(True)
+        self._set_busy(True, "ピーク・区域編集目標に合わせて再最適化中...")
+
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+        worker_holder: list[_OptWorker] = []
+
+        def _work():
+            w = worker_holder[0]
+            return reoptimize_for_peak_edits(
+                project=proj_copy,
+                edits=edits,
+                region_edits=regions,
+                optimize_bores=opt_bores,
+                optimize_dampers=opt_dampers,
+                comprehensive=comp,
+                shell_summary=shell_summary,
+                use_3d_codesign=use_3d_codesign,
+                allowed_components=allowed_comps,
+                min_impedance_ohm=min_z,
+                snap_series=snap,
+                snap_dampers=opt_dampers,
+                phase_coherence_focus=phase_focus,
+                progress_callback=w.emit_progress,
+                cancel_event=cancel_ev,
+            )
+
+        def _on_done(sculpt) -> None:
+            self._project = sculpt.optimized_project
+            self._peak_edits.clear()
+            self._saved_regions.clear()
+            self._updating_region_ui = True
+            self.spin_reg_delta_db.setValue(0.0)
+            self._updating_region_ui = False
+            self._refresh_region_combo()
+            self.schematic.set_project(self._project)
+            self.txt_recipe.setPlainText(sculpt.summary_text + "\n\n" + sculpt.replication.recipe_summary)
+            self._refresh_vgain_warning()
+            self._set_busy(
+                False,
+                f"ピーク・区域再最適化完了! 目標RMSE {sculpt.replication.final_rmse_db:.2f} dB  "
+                + impedance_floor_note(sculpt.replication.min_impedance_ohm, min_z),
+            )
+            self._sync_peak_spinboxes()
+            self._emit_peak_preview()
+            self.project_replaced.emit(self._project)
+
+        def _on_cancel() -> None:
+            self._set_busy(False, "ピーク再最適化をキャンセルしました。")
+
+        def _on_fail(err: str) -> None:
+            self._set_busy(False, f"ピーク再最適化エラー: {err}")
+
+        self._worker = _OptWorker(_work, self)
+        worker_holder.append(self._worker)
+        self._worker.progress_text.connect(self.lbl_status.setText)
+        self._worker.finished_ok.connect(_on_done)
+        self._worker.cancelled.connect(_on_cancel)
+        self._worker.failed.connect(_on_fail)
+        self._worker.start()
 
     def _undo(self) -> None:
         if self._backup_project is None:
