@@ -39,6 +39,15 @@ def snap_to_e_series(value: float, series: str = "E12") -> float:
     return float(np.round(candidates[idx], 6))
 
 
+def step_e_series(value: float, steps: int, series: str = "E12") -> float:
+    """Return the standard value `steps` positions above (or below, if negative) the one nearest to `value`."""
+    table = _E24 if series.upper() == "E24" else _E12
+    snapped = snap_to_e_series(value, series)
+    exponent = int(np.floor(np.log10(snapped) + 1e-9))
+    index = int(np.argmin(np.abs(table - snapped / 10.0**exponent))) + steps
+    return float(np.round(table[index % len(table)] * 10.0 ** (exponent + index // len(table)), 6))
+
+
 def _minimum_phase_rad(log10_f: np.ndarray, mag: np.ndarray, freqs: np.ndarray) -> np.ndarray:
     """Impedance angle [rad] implied by a magnitude curve (rising |Z| -> inductive, positive angle).
 

@@ -15,7 +15,7 @@ from iem_designer.data.dampers import KNOWLES_DAMPERS
 from iem_designer.data.presets import create_iem_preset
 from iem_designer.models.project import IEMProject
 
-from .circuit import snap_to_e_series
+from .circuit import snap_to_e_series, step_e_series
 from .diagnostics import build_phase_coherence_residuals, compute_phase_coherence
 from .synthesizer import simulate_project
 
@@ -336,6 +336,7 @@ class ReplicationResult:
     polarities_label: str = ""
     architecture_comparison: list[dict] = field(default_factory=list)
     phase_coherence_score_100: float = 100.0
+    min_impedance_ohm: float = 0.0
 
 
 def _compute_band_rmse(freqs: np.ndarray, sim_db: np.ndarray, ref_db: np.ndarray) -> dict[str, float]:
@@ -371,6 +372,89 @@ def build_impedance_floor_residual(
         return np.zeros(0, dtype=float)
     z = np.asarray(sim_res.total_impedance_ohm, dtype=float)
     return float(weight) * np.maximum(0.0, float(min_impedance_ohm) - z)
+
+
+# Crossover parts the impedance-floor repair may move: (attribute, component group, lowest, highest value)
+_FLOOR_REPAIR_PARTS = (
+    ("series_r_ohm", "R", 0.0, 1200.0),
+    ("series_c_uf", "C", 0.1, 100.0),
+    ("series_l_mh", "L", 0.05, 15.0),
+    ("shunt_r_ohm", "R", 1.0, 220.0),
+    ("shunt_c_uf", "C", 0.1, 100.0),
+    ("shunt_l_mh", "L", 0.05, 15.0),
+    ("notch_r_ohm", "R", 1.0, 120.0),
+    ("notch_l_mh", "NOTCH", 0.05, 10.0),
+    ("notch_c_uf", "NOTCH", 0.02, 20.0),
+)
+
+
+def enforce_impedance_floor(
+    project: IEMProject,
+    min_impedance_ohm: float,
+    snap_series: Optional[str],
+    allowed: frozenset[str],
+    response_cost: Callable[[IEMProject], float],
+    cancel_event: Optional[threading.Event] = None,
+    max_steps: int = 60,
+) -> float:
+    """Move crossover parts in place until |Z| >= `min_impedance_ohm` over 20 Hz - 20 kHz; return min |Z|.
+
+    The least-squares penalty is soft and snapping moves the parts afterwards, so the floor needs this final
+    check. Each step changes one part to a nearby standard value (a few percent without snapping) and takes
+    the one with the lowest response cost [dB] plus remaining shortfall. Nothing changes if the floor is met.
+    """
+    floor = float(min_impedance_ohm)
+    freqs = np.geomspace(20.0, 20000.0, 512)
+
+    def _measure() -> tuple[float, float]:
+        z = simulate_project(project, freqs=freqs, residual_only=True, need_group_delay=False).total_impedance_ohm
+        short = np.maximum(0.0, floor - z)
+        return float(np.min(z)), float(np.max(short) + np.mean(short))
+
+    def _neighbours(attr: str, value: float, lo: float, hi: float) -> list[float]:
+        snapped = snap_series in {"E12", "E24"}
+        if value <= 0.0:  # only the series resistor may be absent and still be added
+            return [1.0, 2.2, 4.7]
+        if snapped:
+            out = [step_e_series(value, k, snap_series) for k in (-3, -2, -1, 1, 2, 3)]
+        else:
+            out = [value * (1.0 + k) for k in (-0.2, -0.05, -0.01, 0.01, 0.05, 0.2)]
+        return [v for v in out if lo <= v <= hi]
+
+    min_z, shortfall = _measure()
+    for _ in range(max_steps):
+        if shortfall <= 0.0:
+            break
+        _check_cancel(cancel_event)
+        best = None
+        for ch in project.channels:
+            if not ch.enabled or not ch.crossover.enabled:
+                continue
+            xo = ch.crossover
+            for attr, group, lo, hi in _FLOOR_REPAIR_PARTS:
+                value = getattr(xo, attr)
+                if group not in allowed or value is None or (value <= 0.0 and attr != "series_r_ohm"):
+                    continue
+                for candidate in _neighbours(attr, float(value), lo, hi):
+                    setattr(xo, attr, candidate)
+                    cand_z, cand_short = _measure()
+                    if cand_short < shortfall - 1e-9:
+                        score = response_cost(project) + 4.0 * cand_short
+                        if best is None or score < best[0]:
+                            best = (score, xo, attr, candidate, cand_z, cand_short)
+                setattr(xo, attr, value)
+        if best is None:
+            break
+        _, xo, attr, candidate, min_z, shortfall = best
+        setattr(xo, attr, candidate)
+    return min_z
+
+
+def impedance_floor_note(min_z_ohm: float, floor_ohm: float) -> str:
+    """Status text: the achieved minimum |Z|, with a warning when the floor could not be reached."""
+    if min_z_ohm < float(floor_ohm):
+        return f"⚠ 最小|Z| {min_z_ohm:.2f} Ω は下限 {float(floor_ohm):.1f} Ω に届きません"
+    return f"最小|Z| {min_z_ohm:.1f} Ω"
 
 
 def build_passive_regularization_residual(
@@ -1135,6 +1219,18 @@ def replicate_iem_from_fr(
         if (eff_opt_len or eff_opt_dia) and optimize_dampers and ch.acoustic.tubes:
             ch.acoustic.damper_position_ratio = round(float(ch.acoustic.damper_position_ratio) / 0.02) * 0.02
 
+    def _response_cost(proj: IEMProject) -> float:
+        r = simulate_project(proj, freqs=opt_freqs, residual_only=True, need_group_delay=False)
+        err = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned) - opt_ref_aligned
+        return float(np.sqrt(np.mean(err * err)))
+
+    def _enforce_floor() -> float:
+        return enforce_impedance_floor(
+            work, min_impedance_ohm, snap_series, allowed, _response_cost, cancel_event=cancel_event
+        )
+
+    final_min_z = _enforce_floor()
+
     # Stage 5: Post-snap re-polish on continuous parameters (gain, bore length, damper position)
     if comprehensive:
         p_specs, p_x0, p_lb, p_ub = _collect_decision_specs(
@@ -1186,6 +1282,7 @@ def replicate_iem_from_fr(
                     ch.acoustic.tubes[0].length_mm = round(float(ch.acoustic.tubes[0].length_mm), 1)
                 if (eff_opt_len or eff_opt_dia) and optimize_dampers and ch.acoustic.tubes:
                     ch.acoustic.damper_position_ratio = round(float(ch.acoustic.damper_position_ratio) / 0.02) * 0.02
+            final_min_z = _enforce_floor()  # the damper position slightly changes a BA's impedance
 
     final_res = simulate_project(work, freqs=freqs)
     if not allow_virtual_gain:
@@ -1218,7 +1315,8 @@ def replicate_iem_from_fr(
             arch_comparison,
             allowed_components=allowed,
             phase_metrics=phase_metrics,
-        ),
+        ) + "\n" + impedance_floor_note(final_min_z, min_impedance_ohm),
+        min_impedance_ohm=final_min_z,
         hf_rmse_db=float(hf_metrics["hf_rmse_db"]),
         peak_report=list(hf_metrics["peak_pairs"]),
         band_rmse_db=band_rmse,

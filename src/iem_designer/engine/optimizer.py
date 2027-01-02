@@ -18,6 +18,7 @@ from .replicator import (
     _normalize_allowed_components,
     build_hf_peak_aware_residuals,
     build_impedance_floor_residual,
+    enforce_impedance_floor,
     compute_peak_alignment_metrics,
     detect_high_freq_peaks,
 )
@@ -35,6 +36,7 @@ class OptimizationResult:
     message: str
     final_hf_rmse_db: float = 0.0
     final_phase_score_100: float = 100.0
+    min_impedance_ohm: float = 0.0
 
 
 def optimize_crossover_to_target(
@@ -134,6 +136,7 @@ def optimize_crossover_to_target(
             initial_rmse_db=initial_rmse,
             final_rmse_db=initial_rmse,
             iterations=0,
+            min_impedance_ohm=float(simulate_project(work).min_impedance_ohm),
             message="No optimizable crossover parameters found.",
         )
 
@@ -203,6 +206,14 @@ def optimize_crossover_to_target(
                 if v is not None and v > 0:
                     setattr(xo, attr, snap_to_e_series(v, snap_series))
 
+    def _response_cost(proj: IEMProject) -> float:
+        err = simulate_project(proj, freqs=freqs, residual_only=True, need_group_delay=False).total_spl_db - target_db
+        return float(np.sqrt(np.mean(err * err)))
+
+    final_min_z = enforce_impedance_floor(
+        work, min_impedance_ohm, snap_series, allowed, _response_cost, cancel_event=cancel_event
+    )
+
     final_res = simulate_project(work, freqs=freqs)
     final_err = final_res.total_spl_db - target_db
     final_rmse = float(np.sqrt(np.mean(final_err * final_err)))
@@ -217,4 +228,5 @@ def optimize_crossover_to_target(
         message=str(sol.message),
         final_hf_rmse_db=float(hf_metrics["hf_rmse_db"]),
         final_phase_score_100=float(phase_metrics.score_100),
+        min_impedance_ohm=final_min_z,
     )

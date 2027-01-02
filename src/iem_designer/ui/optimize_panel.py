@@ -31,6 +31,7 @@ from iem_designer.engine.exporters import export_bom_csv, export_spice_netlist
 from iem_designer.engine.io_measurements import load_fr_file
 from iem_designer.engine.optimizer import optimize_crossover_to_target
 from iem_designer.engine.replicator import (
+    impedance_floor_note,
     OptimizationCancelled,
     recommend_driver_architecture,
     replicate_iem_from_fr,
@@ -346,6 +347,7 @@ class OptimizePanel(QWidget):
         include_damper = self.chk_damper.isChecked()
         hf_focus = self.chk_hf_peak_focus.isChecked()
         phase_focus = self.chk_phase_focus.isChecked()
+        min_z = float(self.spin_min_z.value())
         proj_copy = self._project.model_copy(deep=True)
         self._backup_project = self._project.model_copy(deep=True)
         self.btn_undo.setEnabled(True)
@@ -367,7 +369,7 @@ class OptimizePanel(QWidget):
                 high_freq_focus=hf_focus,
                 phase_coherence_focus=phase_focus,
                 allowed_components=self._selected_rep_components(),
-                min_impedance_ohm=float(self.spin_min_z.value()),
+                min_impedance_ohm=min_z,
                 progress_cb=w.emit_progress,
                 cancel_event=cancel_ev,
             )
@@ -379,7 +381,8 @@ class OptimizePanel(QWidget):
             self._set_busy(
                 False,
                 f"RMSE: {res.initial_rmse_db:.2f} dB → {res.final_rmse_db:.2f} dB "
-                f"(>2kHz: {res.final_hf_rmse_db:.2f} dB, {res.iterations} evals, snap={snap or 'Exact'})",
+                f"(>2kHz: {res.final_hf_rmse_db:.2f} dB, {res.iterations} evals, snap={snap or 'Exact'})  "
+                + impedance_floor_note(res.min_impedance_ohm, min_z),
             )
             self.project_replaced.emit(self._project)
 
@@ -533,7 +536,8 @@ class OptimizePanel(QWidget):
             self._set_busy(
                 False,
                 f"再現完了! スコア {rep.match_score_100:.1f}/100  "
-                f"(RMSE {rep.initial_rmse_db:.2f} → {rep.final_rmse_db:.2f} dB / >2kHz: {rep.hf_rmse_db:.2f} dB)",
+                f"(RMSE {rep.initial_rmse_db:.2f} → {rep.final_rmse_db:.2f} dB / >2kHz: {rep.hf_rmse_db:.2f} dB)  "
+                + impedance_floor_note(rep.min_impedance_ohm, min_z),
             )
             self.project_replaced.emit(self._project)
 
