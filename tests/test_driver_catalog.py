@@ -27,6 +27,13 @@ OFFICIAL = {
     "Knowles SR-32453 (Full-Range BA)": ((4.06, 6.40, 6.40), 25.0, 32.5, 46.0, 105.0, 0.1),
     "Knowles RAB-32033 (Full-Range BA)": ((5.15, 2.96, 2.58), 22.0, 33.5, 52.0, 106.5, 0.115),
     "Knowles RAB-32257 (Full-Range BA)": ((5.15, 2.96, 2.58), 22.0, 33.0, 49.5, 106.2, 0.115),
+    "Knowles SWFK-31736 (Dual Tweeter BA)": ((5.00, 2.73, 3.86), 6.3, 6.6, 6.9, 102.0, 0.1),
+    "Knowles GK-31732 (3-BA Hybrid Package)": ((9.46, 7.18, 6.81), 24.1, 23.0, 11.0, 113.0, 0.1),
+    "Knowles GV-32830 (Woofer BA)": ((7.87, 6.78, 5.59), 35.0, 50.0, 28.0, 113.0, 0.1),
+    "Knowles RAF-32873 (Mid/High BA)": ((5.15, 2.96, 2.58), 22.0, 33.0, 50.0, 106.2, 0.115),
+    "Sonion 38D1XJ (Dual Woofer BA)": ((7.87, 5.60, 4.09), 12.5, 17.5, 22.5, 104.5, 0.1),
+    "Sonion 33AJ007i (Woofer BA)": ((7.87, 5.60, 4.09), 12.0, 18.0, 28.0, 116.0, 0.1),
+    "Sonion 2356 (Mid/Full BA)": ((6.30, 4.29, 2.96), 26.0, 31.5, 41.5, 106.5, 0.1),
 }
 DB01 = "Sonion EST65DB01 (Dual High-Sens EST)"
 EST = "Sonion EST65DA01 (Electrostatic)"
@@ -43,7 +50,14 @@ def test_confirmed_models_carry_the_datasheet_values(name):
     assert z[1000.0] == pytest.approx(z_1k, abs=0.02)
     assert dict(d.fr_points)[1000.0] == pytest.approx(spl - 20 * np.log10(volts), abs=0.01)
     assert d.sensitivity_db_spl_at_1v == dict(d.fr_points)[1000.0]
-    assert d.data_status == "official" and d.data_url.startswith("https://www.knowles.com/")
+    assert d.data_status == "official" and d.data_url.startswith(
+        (
+            "https://www.knowles.com/",
+            "https://product.knowles.com/",
+            "https://www.soundlinkhearing.net/",
+            "https://ja.aliexpress.com/",
+        )
+    )
 
 
 def test_every_preset_says_where_its_data_comes_from():

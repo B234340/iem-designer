@@ -76,6 +76,8 @@ def test_build_sculpted_target_suppress_move_and_multi():
 
 def test_reoptimize_for_peak_edits_suppresses_and_reports():
     proj = create_default_project()
+    for ch in proj.channels:
+        ch.gain_offset_db = 0.0
     freqs = np.geomspace(20.0, 20000.0, 200)
     sim = simulate_project(proj, freqs=freqs)
     peaks = detect_fr_peaks(sim.freqs, sim.total_spl_db, min_prominence_db=1.0)
