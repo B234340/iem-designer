@@ -10,7 +10,7 @@ from typing import Optional, Union
 import numpy as np
 
 from iem_designer.models.driver import DriverSpec
-from iem_designer.models.project import DriverChannel, IEMProject
+from iem_designer.models.project import DriverChannel, IEMProject, with_transformers
 
 from .native_accel import (
     is_native_enabled,
@@ -806,7 +806,7 @@ def audit_driver_layout(
     nozzle_dir = get_nozzle_normal(project)
 
     aabbs: list[tuple[DriverChannel, np.ndarray, np.ndarray]] = []
-    for ch in active:
+    for ch in with_transformers(active):
         lo, hi = _driver_aabb(ch)
         aabbs.append((ch, lo, hi))
 
@@ -1179,7 +1179,7 @@ def auto_pack_drivers_checked(
     `(False, original_copy, japanese_error_message)`.
     """
     work = project.model_copy(deep=True)
-    active = [ch for ch in work.channels if ch.enabled]
+    active = with_transformers([ch for ch in work.channels if ch.enabled])
     if not active:
         return True, work, ""
 
@@ -2266,7 +2266,7 @@ def estimate_internal_cavity_volume_mm3(
             gross_cavity = dx * dy * dz * 0.35
 
     used = 0.0
-    for ch in project.channels:
+    for ch in with_transformers(project.channels):
         if not ch.enabled:
             continue
         if ch.driver.driver_type.value == "DD":
@@ -2397,7 +2397,7 @@ def _resolve_channel_export_geometry(
             eff_r = min(own_r, r_port) * (0.72 if len(items) > 1 else 0.96)
             ch_to_port_info[c.id] = (p_center, eff_r)
 
-    aabbs = [(ch, *_driver_aabb(ch)) for ch in active]
+    aabbs = [(ch, *_driver_aabb(ch)) for ch in with_transformers(active)]
     adj_members: dict[str, list[np.ndarray]] = {}
     for ch in active:
         ag = ch.placement.adjacent_group
@@ -2496,7 +2496,8 @@ def export_fusion360_script(project: IEMProject, output_path: Union[str, Path]) 
     nozzle_exit, nozzle_dir, ch_to_port_info, aabbs, adj_centers = _resolve_channel_export_geometry(project)
     for i, (ch, lo, hi) in enumerate(aabbs):
         if ch.driver.driver_type.value == "BCD":
-            lines.append(f"        # Channel: {ch.label} (BCD direct shell coupling — no sound bore)")
+            reason = "step-up transformer" if ch.is_transformer else "BCD direct shell coupling"
+            lines.append(f"        # Channel: {ch.label} ({reason} — no sound bore)")
             continue
         center = 0.5 * (lo + hi)
         port_center, eff_r = ch_to_port_info.get(ch.id, (nozzle_exit, 0.75))

@@ -115,7 +115,7 @@ def export_design_report_html(
         data_tag = f"（{ch.driver.data_status_label}）" if ch.driver.data_status_label else ""
         bom_rows.append(f"<tr><td>{lbl}</td><td>Driver {pol_tag}</td><td>{html.escape(ch.driver.name)}</td><td>{ch.driver.pkg_length_mm:.1f}×{ch.driver.pkg_width_mm:.1f}×{ch.driver.pkg_height_mm:.1f} mm{data_tag}</td></tr>")
         if ch.driver.needs_step_up_transformer:
-            bom_rows.append(f"<tr><td>{lbl}</td><td>昇圧トランス</td><td>{html.escape(ch.driver.name)} 用 {ch.driver.transformer_size_label or '（寸法はメーカー資料で確認）'}</td><td>別部品・3D配置には含まれない</td></tr>")
+            bom_rows.append(f"<tr><td>{lbl}</td><td>昇圧トランス</td><td>{html.escape(ch.driver.name)} 用 {ch.driver.transformer_size_label or '（寸法はメーカー資料で確認）'}</td><td>別部品{'' if ch.driver.transformer_size_mm else '・寸法未登録のため3D配置には含まれない'}</td></tr>")
         xo = ch.crossover
         if xo.enabled:
             if xo.series_r_ohm > 0:

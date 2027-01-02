@@ -23,7 +23,7 @@ from iem_designer.engine.layout import (
     pick_mesh_plane,
     route_flexible_bore_curve,
 )
-from iem_designer.models import DriverType, IEMProject
+from iem_designer.models import DriverType, IEMProject, transformer_owner_id, with_transformers
 
 from .driver_meshes import (
     _draw_cylinder,
@@ -450,7 +450,7 @@ class Shell3DWidget(QOpenGLWidget):
         pts = []
         if self._mesh_vertices is not None and len(self._mesh_vertices) > 0:
             pts.append(self._mesh_vertices.astype(np.float64))
-        for ch in self._project.channels:
+        for ch in with_transformers(self._project.channels):
             if ch.enabled:
                 c = np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm], dtype=float)
                 h = np.array([ch.driver.pkg_length_mm * 0.5, ch.driver.pkg_width_mm * 0.5, ch.driver.pkg_height_mm * 0.5])
@@ -642,7 +642,7 @@ class Shell3DWidget(QOpenGLWidget):
     def _get_selected_channel(self):
         if not self._selected_channel_id:
             return None
-        for ch in self._project.channels:
+        for ch in with_transformers(self._project.channels):
             if ch.id == self._selected_channel_id and ch.enabled:
                 return ch
         return None
@@ -750,7 +750,10 @@ class Shell3DWidget(QOpenGLWidget):
         nu /= max(float(np.linalg.norm(nu)), 1e-6)
         nv = np.cross(nozzle_dir, nu)
 
-        enabled_chs = [(i, c) for i, c in enumerate(self._project.channels) if c.enabled]
+        row_of = {c.id: i for i, c in enumerate(self._project.channels)}
+        enabled_chs = [
+            (row_of[transformer_owner_id(c.id)], c) for c in with_transformers(self._project.channels) if c.enabled
+        ]
         # BCD drivers couple mechanically to the shell wall — no sound-bore tube or nozzle port
         acoustic_chs = [(i, c) for i, c in enabled_chs if c.driver.driver_type != DriverType.BCD]
         bcd_chs = [(i, c) for i, c in enabled_chs if c.driver.driver_type == DriverType.BCD]
@@ -832,7 +835,8 @@ class Shell3DWidget(QOpenGLWidget):
                 ch_pos = np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm], dtype=float)
                 aim_pt = nozzle + (ch_pos - adj_centers[ag])
             draw_realistic_driver(ch, aim_pt, (r, g, b), is_selected=is_sel, is_collision=is_coll)
-            bcd_wave_items.append((ch, (r, g, b)))
+            if not ch.is_transformer:
+                bcd_wave_items.append((ch, (r, g, b)))
 
         # Pass 1b: draw all acoustic drivers and collect spout poses + world AABBs
         acoustic_ch_objs: list[object] = []
@@ -1080,7 +1084,7 @@ class Shell3DWidget(QOpenGLWidget):
         self._last_screen_centers = {}
         self._gizmo_screen_handles = {}
         if self.xray_mode or self.section_mode or self.gizmo_enabled:
-            for ch in self._project.channels:
+            for ch in with_transformers(self._project.channels):
                 if not ch.enabled:
                     continue
                 sx, sy = self._project_point_screen(np.array([ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm]))
@@ -1312,7 +1316,7 @@ class Shell3DWidget(QOpenGLWidget):
                 self.selection_changed.emit(list(self._selected_channel_ids))
                 self.driver_selected.emit(hit_id)
                 if self.gizmo_enabled:
-                    ch = next((c for c in self._project.channels if c.id == hit_id), None)
+                    ch = next((c for c in with_transformers(self._project.channels) if c.id == hit_id), None)
                     self._active_gizmo_handle = "free"
                     self._dragging_driver_id = hit_id
                     self._gizmo_drag_start_pt = pos
@@ -1382,7 +1386,7 @@ class Shell3DWidget(QOpenGLWidget):
             return
 
         if self._dragging_driver_id is not None and self._drag_button == Qt.MouseButton.LeftButton:
-            ch = next((c for c in self._project.channels if c.id == self._dragging_driver_id), None)
+            ch = next((c for c in with_transformers(self._project.channels) if c.id == self._dragging_driver_id), None)
             if ch is None:
                 return
             handle = self._active_gizmo_handle

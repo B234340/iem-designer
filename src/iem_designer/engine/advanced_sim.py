@@ -8,7 +8,7 @@ from typing import Optional
 import numpy as np
 
 from iem_designer.models.acoustic import EnvironmentSpec, HelmholtzNotchSpec
-from iem_designer.models.project import IEMProject
+from iem_designer.models.project import IEMProject, with_transformers
 
 from .acoustics import air_properties
 from .circuit import driver_impedance, evaluate_channel_circuit, snap_to_e_series
@@ -479,7 +479,7 @@ def audit_3d_print_dfm(
     nozzle = np.asarray((project.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3], dtype=float)
     nozzle_dir = get_nozzle_normal(project)
     active = [ch for ch in project.channels if ch.enabled and ch.driver.driver_type.value != "BCD"]
-    boxes = [_driver_aabb(ch) for ch in project.channels if ch.enabled]
+    boxes = [_driver_aabb(ch) for ch in with_transformers(project.channels) if ch.enabled]
 
     curves: list[tuple[str, np.ndarray, float]] = []
     issues: list[str] = []

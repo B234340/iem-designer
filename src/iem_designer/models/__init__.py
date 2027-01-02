@@ -11,7 +11,7 @@ from .acoustic import (
 )
 from .crossover import CrossoverNetwork
 from .driver import DriverSpec, DriverType
-from .project import CableSpec, DriverChannel, IEMProject
+from .project import CableSpec, DriverChannel, IEMProject, transformer_owner_id, with_transformers
 from .shell import DriverPlacement, ShellTemplate
 
 __all__ = [
@@ -30,4 +30,6 @@ __all__ = [
     "ShellTemplate",
     "TubeSegment",
     "VentSpec",
+    "transformer_owner_id",
+    "with_transformers",
 ]

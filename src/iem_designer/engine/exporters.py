@@ -160,7 +160,8 @@ def export_bom_csv(project: IEMProject, output_path: Union[str, Path]) -> Path:
                 "Step-up Transformer",
                 f"For {ch.driver.name} ({ch.driver.transformer_size_label or 'size: see manufacturer'})",
                 "1",
-                "Separate part; not included in the 3D layout",
+                "Separate part"
+                + ("" if ch.driver.transformer_size_mm else "; size unknown, not included in the 3D layout"),
             ))
         xo = ch.crossover
         if xo.enabled:

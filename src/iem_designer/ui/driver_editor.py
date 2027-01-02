@@ -669,8 +669,13 @@ class DriverEditorWidget(QWidget):
         elif is_driver_preset_name(d.name):
             text += "\n⚠ 登録データの更新前に保存されたドライバーです。プリセットを選び直すと新しい値になります。"
         if d.needs_step_up_transformer:
-            size = f"、最大{d.transformer_size_label}" if d.transformer_size_label else ""
-            text += f"\n⚠ 駆動には昇圧トランス（別部品{size}）が必要です。3D配置には含まれないため、置き場所を別途確保してください。"
+            if d.transformer_size_label:
+                text += f"\n昇圧トランス（別部品、最大{d.transformer_size_label}）が必要です。3D配置では独立した部品として扱います。"
+            else:
+                text += (
+                    "\n⚠ 駆動には昇圧トランス（別部品）が必要です。寸法が未登録で3D配置に含まれないため、"
+                    "置き場所を別途確保してください。"
+                )
         for problem in channel_measurement_file_problems(ch):
             text += f"\n⚠ {problem}（内蔵データで計算中）"
         self.lbl_custom_files.setText(text)

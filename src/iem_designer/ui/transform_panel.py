@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from iem_designer.models import IEMProject
+from iem_designer.models import IEMProject, with_transformers
 
 
 class TransformOverlayWidget(QFrame):
@@ -221,10 +221,10 @@ class TransformOverlayWidget(QFrame):
         prev_id = self.current_channel_id()
         self._updating = True
         self.combo_target.clear()
-        for ch in project.channels:
+        for ch in with_transformers(project.channels):
             self.combo_target.addItem(ch.label, ch.id)
         if prev_id is not None:
-            idx = next((i for i, c in enumerate(project.channels) if c.id == prev_id), 0)
+            idx = next((i for i, c in enumerate(with_transformers(project.channels)) if c.id == prev_id), 0)
             if project.channels:
                 self.combo_target.setCurrentIndex(idx)
         self._updating = False
@@ -235,7 +235,7 @@ class TransformOverlayWidget(QFrame):
         return str(val) if val is not None else None
 
     def set_channel_by_id(self, ch_id: str) -> None:
-        idx = next((i for i, c in enumerate(self._project.channels) if c.id == ch_id), -1)
+        idx = next((i for i, c in enumerate(with_transformers(self._project.channels)) if c.id == ch_id), -1)
         if idx >= 0:
             self._updating = True
             self.combo_target.setCurrentIndex(idx)
@@ -244,9 +244,9 @@ class TransformOverlayWidget(QFrame):
 
     def sync_from_model(self) -> None:
         row = self.combo_target.currentIndex()
-        if not (0 <= row < len(self._project.channels)):
+        if not (0 <= row < len(with_transformers(self._project.channels))):
             return
-        pl = self._project.channels[row].placement
+        pl = with_transformers(self._project.channels)[row].placement
         self._updating = True
         self.spin_x.setValue(float(pl.x_mm))
         self.spin_y.setValue(float(pl.y_mm))
@@ -257,18 +257,18 @@ class TransformOverlayWidget(QFrame):
         self._updating = False
 
     def _on_target_changed(self, row: int) -> None:
-        if self._updating or not (0 <= row < len(self._project.channels)):
+        if self._updating or not (0 <= row < len(with_transformers(self._project.channels))):
             return
         self.sync_from_model()
-        self.channel_switched.emit(self._project.channels[row].id)
+        self.channel_switched.emit(with_transformers(self._project.channels)[row].id)
 
     def _on_spin_edited(self) -> None:
         if self._updating:
             return
         row = self.combo_target.currentIndex()
-        if not (0 <= row < len(self._project.channels)):
+        if not (0 <= row < len(with_transformers(self._project.channels))):
             return
-        ch = self._project.channels[row]
+        ch = with_transformers(self._project.channels)[row]
         ch.placement.x_mm = float(self.spin_x.value())
         ch.placement.y_mm = float(self.spin_y.value())
         ch.placement.z_mm = float(self.spin_z.value())
@@ -279,9 +279,9 @@ class TransformOverlayWidget(QFrame):
 
     def _reset_rotation(self) -> None:
         row = self.combo_target.currentIndex()
-        if not (0 <= row < len(self._project.channels)):
+        if not (0 <= row < len(with_transformers(self._project.channels))):
             return
-        ch = self._project.channels[row]
+        ch = with_transformers(self._project.channels)[row]
         ch.placement.rot_x_deg = 0.0
         ch.placement.rot_y_deg = 0.0
         ch.placement.yaw_deg = 0.0

@@ -44,7 +44,7 @@ from iem_designer.engine.layout import (
 )
 from iem_designer.engine.report import export_design_report_html
 from iem_designer.engine.synthesizer import compute_target_error_stats, simulate_project
-from iem_designer.models import IEMProject
+from iem_designer.models import IEMProject, transformer_owner_id, with_transformers
 
 from .browser_tree import BrowserTreeWidget
 from .driver_editor import DriverEditorWidget
@@ -535,8 +535,8 @@ class MainWindow(QMainWindow):
     def _start_move_for_channel_id(self, ch_id: str) -> None:
         self.main_3d_view.set_selected_channel_id(ch_id)
         self.transform_hud.set_channel_by_id(ch_id)
-        self.driver_editor.select_channel_by_id(ch_id)
-        idx = next((i for i, c in enumerate(self.project.channels) if c.id == ch_id), 0)
+        self.driver_editor.select_channel_by_id(transformer_owner_id(ch_id))
+        idx = next((i for i, c in enumerate(with_transformers(self.project.channels)) if c.id == ch_id), 0)
         self.shell_panel.combo_ch.setCurrentIndex(idx)
         if self.act_tb_move.isChecked():
             self._toggle_move_hud(True)
@@ -626,7 +626,9 @@ class MainWindow(QMainWindow):
 
     def _show_3d_context_menu(self, global_pos, ch_id: Optional[str]) -> None:
         menu = QMenu(self)
-        sel_ids = list(self._selected_channel_ids)
+        # Sharing a Way or bonding side by side applies to drivers only; a transformer stands for its driver
+        ch_id = transformer_owner_id(ch_id) if ch_id else ch_id
+        sel_ids = list(dict.fromkeys(transformer_owner_id(i) for i in self._selected_channel_ids))
         if not sel_ids and ch_id:
             sel_ids = [ch_id]
         target_ch = next((c for c in self.project.channels if c.id == ch_id), None)
@@ -731,8 +733,8 @@ class MainWindow(QMainWindow):
 
     def _on_hud_channel_switched(self, ch_id: str) -> None:
         self.main_3d_view.set_selected_channel_id(ch_id)
-        self.driver_editor.select_channel_by_id(ch_id)
-        idx = next((i for i, c in enumerate(self.project.channels) if c.id == ch_id), 0)
+        self.driver_editor.select_channel_by_id(transformer_owner_id(ch_id))
+        idx = next((i for i, c in enumerate(with_transformers(self.project.channels)) if c.id == ch_id), 0)
         self.shell_panel.combo_ch.setCurrentIndex(idx)
 
     def _open_inspector_tab(self, tab_idx: int) -> None:
@@ -851,11 +853,11 @@ class MainWindow(QMainWindow):
 
     def _on_3d_driver_selected(self, ch_id: str) -> None:
         # Select cleanly without popping open the right inspector (Fusion behavior)
-        self.driver_editor.select_channel_by_id(ch_id)
+        self.driver_editor.select_channel_by_id(transformer_owner_id(ch_id))
         self.transform_hud.set_channel_by_id(ch_id)
-        idx = next((i for i, c in enumerate(self.project.channels) if c.id == ch_id), 0)
+        idx = next((i for i, c in enumerate(with_transformers(self.project.channels)) if c.id == ch_id), 0)
         self.shell_panel.combo_ch.setCurrentIndex(idx)
-        ch = self.project.channels[idx] if 0 <= idx < len(self.project.channels) else None
+        ch = next((c for c in with_transformers(self.project.channels) if c.id == ch_id), None)
         if ch is not None:
             self.statusBar().showMessage(f"選択中: {ch.label} — M: 移動 | 右クリック: 操作メニュー")
 
@@ -951,6 +953,7 @@ class MainWindow(QMainWindow):
 
     def _on_project_mutated(self) -> None:
         self.browser_tree.refresh()
+        self.transform_hud.set_project(self.project)
         self.optimize_panel.refresh_schematic()
         audit = audit_driver_layout(self.project, self.shell_panel._shell_summary)
         self.shell_panel.refresh_layout_only(audit=audit)

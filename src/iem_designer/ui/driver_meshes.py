@@ -532,6 +532,13 @@ def _draw_planar(
     return np.array([0.0, 0.0, z_spout_tip], dtype=float)
 
 
+def _draw_est_transformer_block(hx: float, hy: float, hz: float, accent: tuple[float, float, float, float]) -> None:
+    """Generic transformer block inside the package, for models whose transformer size is not known."""
+    _draw_beveled_box(hx * 0.62, hy * 0.92, hz * 0.88, bevel=0.18, center=np.array([-hx * 0.36, 0.0, 0.0]))
+    _set_material(accent, specular=(0.82, 0.84, 0.88, 1.0), shininess=65.0)
+    _draw_beveled_box(hx * 0.42, hy * 0.68, 0.08, bevel=0.02, center=np.array([-hx * 0.36, 0.0, hz * 0.90]))
+
+
 def _draw_est(
     ch: DriverChannel,
     accent: tuple[float, float, float, float],
@@ -559,12 +566,12 @@ def _draw_est(
     tx_col = _COL_COLLISION if is_coll else _COL_GUNMETAL
     ring_col = _COL_SELECT if is_sel else (_COL_COLLISION if is_coll else _COL_GOLD)
 
-    # Rear step-up transformer block
+    # Rear step-up transformer block, or a plain mounting plate when the transformer is a body of its own
     _set_material(tx_col, specular=(0.70, 0.72, 0.78, 1.0), shininess=58.0)
-    _draw_beveled_box(hx * 0.62, hy * 0.92, hz * 0.88, bevel=0.18, center=np.array([-hx * 0.36, 0.0, 0.0]))
-    # Accent label plate on top of transformer
-    _set_material(accent, specular=(0.82, 0.84, 0.88, 1.0), shininess=65.0)
-    _draw_beveled_box(hx * 0.42, hy * 0.68, 0.08, bevel=0.02, center=np.array([-hx * 0.36, 0.0, hz * 0.90]))
+    if ch.driver.transformer_size_mm is not None:
+        _draw_beveled_box(0.3, hy * 0.92, hz * 0.88, bevel=0.08, center=np.array([hx * 0.22 - 0.3, 0.0, 0.0]))
+    else:
+        _draw_est_transformer_block(hx, hy, hz, accent)
 
     # Dual circular gold-ringed electret capsules on front (+X)
     r_cap = min(hy * 0.50, hz * 0.85, 1.85)
@@ -591,6 +598,26 @@ def _draw_est(
     _draw_cylinder(np.array([x_tip - 0.20, 0.0, 0.0]), np.array([x_tip + 0.01, 0.0, 0.0]), 0.40, 0.40, segments=14, cap0=False)
 
     return np.array([x_tip, 0.0, 0.0], dtype=float)
+
+
+def _draw_transformer(
+    ch: DriverChannel,
+    accent: tuple[float, float, float, float],
+    is_sel: bool,
+    is_coll: bool,
+) -> np.ndarray:
+    """Draw the separate step-up transformer: cast block with the input and output boards on top."""
+    hx, hy, hz = 0.5 * ch.driver.pkg_length_mm, 0.5 * ch.driver.pkg_width_mm, 0.5 * ch.driver.pkg_height_mm
+    _set_material(
+        _COL_COLLISION if is_coll else (_COL_SELECT if is_sel else _COL_GUNMETAL),
+        specular=(0.70, 0.72, 0.78, 1.0),
+        shininess=58.0,
+    )
+    _draw_beveled_box(hx, hy, hz - 0.1, bevel=0.18, center=np.array([0.0, 0.0, -0.1]))
+    _set_material(accent, specular=(0.82, 0.84, 0.88, 1.0), shininess=65.0)
+    for sx in (-0.5, 0.5):
+        _draw_beveled_box(hx * 0.34, hy * 0.62, 0.1, bevel=0.02, center=np.array([sx * hx, 0.0, hz - 0.1]))
+    return np.array([hx, 0.0, 0.0], dtype=float)
 
 
 def _draw_bcd(
@@ -653,6 +680,8 @@ def draw_realistic_driver(
             local_spout = _draw_planar(ch, accent, is_selected, is_collision)
         elif dtype == DriverType.EST:
             local_spout = _draw_est(ch, accent, is_selected, is_collision)
+        elif ch.is_transformer:
+            local_spout = _draw_transformer(ch, accent, is_selected, is_collision)
         elif dtype == DriverType.BCD:
             local_spout = _draw_bcd(ch, accent, is_selected, is_collision)
         else:

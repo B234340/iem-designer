@@ -1,13 +1,13 @@
 """Top-level IEM project and driver channel models."""
 
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 from pydantic import BaseModel, Field
 
 from .acoustic import AcousticPath, CouplerSpec, EnvironmentSpec, SharedNozzleBore
 from .crossover import CrossoverNetwork
-from .driver import DriverSpec
+from .driver import DriverSpec, DriverType
 from .shell import DriverPlacement, ShellTemplate
 
 
@@ -16,6 +16,19 @@ class CableSpec(BaseModel):
 
     resistance_ohm: float = Field(default=0.25, ge=0.0, description="Total round-trip cable resistance [Ohm]")
     inductance_uh: float = Field(default=1.0, ge=0.0, description="Cable series inductance [uH]")
+
+
+_TRANSFORMER_SUFFIX = "::transformer"
+
+
+def with_transformers(channels: list["DriverChannel"]) -> list["DriverChannel"]:
+    """All bodies that take up room in the shell: the channels, in order, then their transformers."""
+    return [*channels, *(body for ch in channels if (body := ch.transformer_body()) is not None)]
+
+
+def transformer_owner_id(body_id: str) -> str:
+    """Channel id for a body id: the owner for a transformer, the id itself for a driver."""
+    return body_id.removesuffix(_TRANSFORMER_SUFFIX)
 
 
 class DriverChannel(BaseModel):
@@ -31,6 +44,44 @@ class DriverChannel(BaseModel):
     crossover: CrossoverNetwork = Field(default_factory=CrossoverNetwork)
     acoustic: AcousticPath = Field(default_factory=AcousticPath)
     placement: DriverPlacement = Field(default_factory=DriverPlacement)
+    transformer_placement: Optional[DriverPlacement] = Field(
+        default=None, description="Pose of the separate step-up transformer (electrostatic tweeters only)"
+    )
+
+    @property
+    def is_transformer(self) -> bool:
+        """True for the stand-in channel returned by `transformer_body`."""
+        return self.id.endswith(_TRANSFORMER_SUFFIX)
+
+    def transformer_body(self) -> Optional["DriverChannel"]:
+        """The step-up transformer as a silent box for the 3D layout, or None if there is none of known size.
+
+        The box has no sound outlet, which the layout code expresses as the BCD type. Its `placement` is this
+        channel's own `transformer_placement`, so moving the box moves the transformer. Without a pose yet,
+        it starts directly above the tweeter.
+        """
+        size = self.driver.transformer_size_mm
+        if size is None or not self.driver.needs_step_up_transformer:
+            return None
+        if self.transformer_placement is None:
+            p = self.placement
+            lift = 0.5 * (self.driver.pkg_height_mm + size[2]) + 0.6
+            self.transformer_placement = DriverPlacement(x_mm=p.x_mm, y_mm=p.y_mm, z_mm=round(p.z_mm + lift, 2))
+        return DriverChannel(
+            id=self.id + _TRANSFORMER_SUFFIX,
+            label=f"{self.label} トランス",
+            enabled=self.enabled,
+            driver=DriverSpec(
+                id="step_up_transformer",
+                name="Step-up transformer",
+                driver_type=DriverType.BCD,
+                role="Transformer",
+                pkg_length_mm=size[0],
+                pkg_width_mm=size[1],
+                pkg_height_mm=size[2],
+            ),
+            placement=self.transformer_placement,
+        )
 
 
 class IEMProject(BaseModel):

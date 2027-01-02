@@ -31,7 +31,7 @@ from iem_designer.engine.layout import (
     export_fusion360_script,
     export_layout_guide_stl,
 )
-from iem_designer.models import IEMProject, TubeSegment
+from iem_designer.models import IEMProject, TubeSegment, transformer_owner_id, with_transformers
 
 from .collapsible import CollapsibleSection, make_guide_banner
 from .plot_panel import CHANNEL_COLORS
@@ -230,7 +230,7 @@ class ShellPanel(QWidget):
         self._update_nozzle_normal_label()
 
         self.combo_ch.clear()
-        for ch in project.channels:
+        for ch in with_transformers(project.channels):
             self.combo_ch.addItem(ch.label, ch.id)
         self._updating = False
 
@@ -252,10 +252,11 @@ class ShellPanel(QWidget):
         prev_idx = self.combo_ch.currentIndex()
         self._updating = True
         self.combo_ch.clear()
-        for ch in self._project.channels:
+        bodies = with_transformers(self._project.channels)
+        for ch in bodies:
             self.combo_ch.addItem(ch.label, ch.id)
-        if self._project.channels:
-            idx = min(max(prev_idx, 0), len(self._project.channels) - 1)
+        if bodies:
+            idx = min(max(prev_idx, 0), len(bodies) - 1)
             self.combo_ch.setCurrentIndex(idx)
         self._updating = False
         self._load_selected_placement(self.combo_ch.currentIndex())
@@ -268,10 +269,11 @@ class ShellPanel(QWidget):
         self.lbl_nozzle_normal.setText(f"法線: ({nnx:+.3f}, {nny:+.3f}, {nnz:+.3f})")
 
     def _load_selected_placement(self, row: int) -> None:
-        if not (0 <= row < len(self._project.channels)):
+        bodies = with_transformers(self._project.channels)
+        if not (0 <= row < len(bodies)):
             return
         self._updating = True
-        pl = self._project.channels[row].placement
+        pl = bodies[row].placement
         self.spin_x.setValue(pl.x_mm)
         self.spin_y.setValue(pl.y_mm)
         self.spin_z.setValue(pl.z_mm)
@@ -284,8 +286,9 @@ class ShellPanel(QWidget):
         if self._updating:
             return
         row = self.combo_ch.currentIndex()
-        if 0 <= row < len(self._project.channels):
-            pl = self._project.channels[row].placement
+        bodies = with_transformers(self._project.channels)
+        if 0 <= row < len(bodies):
+            pl = bodies[row].placement
             pl.x_mm = float(self.spin_x.value())
             pl.y_mm = float(self.spin_y.value())
             pl.z_mm = float(self.spin_z.value())
@@ -371,10 +374,11 @@ class ShellPanel(QWidget):
 
         nx, ny, nz = (self._project.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3]
         active_idx = 0
-        for idx, ch in enumerate(self._project.channels):
+        row_of = {ch.id: i for i, ch in enumerate(self._project.channels)}
+        for ch in with_transformers(self._project.channels):
             if not ch.enabled:
                 continue
-            color = CHANNEL_COLORS[idx % len(CHANNEL_COLORS)]
+            color = CHANNEL_COLORS[row_of[transformer_owner_id(ch.id)] % len(CHANNEL_COLORS)]
             pen = pg.mkPen(color, width=1.6)
             route_pen = pg.mkPen(color, width=1.0)
             cx, cy, cz = ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm
@@ -403,6 +407,9 @@ class ShellPanel(QWidget):
             ryz.setData([cy, ny], [cz, nz])
             for it in (bxy, bxz, byz, rxy, rxz, ryz):
                 it.show()
+            if ch.is_transformer:  # no sound path to the nozzle
+                for it in (rxy, rxz, ryz):
+                    it.hide()
             active_idx += 1
 
         for k in range(active_idx, len(self._drv_box_items)):
@@ -447,6 +454,7 @@ class ShellPanel(QWidget):
             return
         for src, dst in zip(packed.channels, self._project.channels):
             dst.placement = src.placement
+            dst.transformer_placement = src.transformer_placement
         self._load_selected_placement(self.combo_ch.currentIndex())
         self._refresh_views_and_audit()
         self.nozzle_applied.emit()
