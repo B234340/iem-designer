@@ -7,14 +7,51 @@ from typing import Union
 
 import numpy as np
 
-from iem_designer.models.project import IEMProject
+from iem_designer.models.project import DriverChannel, IEMProject
 
-from .synthesizer import SimulationResult
+from .impedance_fit import ImpedanceFit, fit_passive_impedance
+from .synthesizer import SimulationResult, channel_driver_impedance
 
 
 def _safe_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name).strip("_")
     return cleaned or "ch"
+
+
+def _spice_driver_lines(project: IEMProject, ch: DriverChannel, tag: str, node: str) -> list[str]:
+    """Driver as `R + L + parallel RLC sections`, matching the impedance that the simulation uses."""
+    drv = ch.driver
+    freqs = np.geomspace(20.0, 20000.0, 301)
+    z = channel_driver_impedance(project, ch, freqs)
+
+    # The driver's own lumped values when the simulation uses them unchanged, otherwise a fitted circuit
+    sections = ()
+    if drv.impedance_peak_ohm > 0 and drv.resonance_hz > 0 and drv.q_factor > 0:
+        sections = ((drv.impedance_peak_ohm, drv.resonance_hz, drv.q_factor),)
+    fit = ImpedanceFit(float(drv.dc_resistance_ohm), max(float(drv.inductance_mh), 0.0) * 1e-3, sections, 0.0)
+    if np.max(np.abs(fit.impedance(freqs) / z - 1.0)) > 1e-3:
+        fit = fit_passive_impedance(freqs, z)
+        mag_err = np.max(np.abs(20.0 * np.log10(np.abs(fit.impedance(freqs) / z))))
+        note = f"* Driver impedance fitted to the simulated curve, 20 Hz-20 kHz (|Z| within {mag_err:.2f} dB)"
+    else:
+        note = "* Driver impedance from its lumped parameters"
+
+    elements = [[(f"Rdc_{tag}", f"{max(fit.r0_ohm, 1e-6):.6g}")]]
+    if fit.l0_h > 0:
+        elements.append([(f"Le_{tag}", f"{fit.l0_h * 1e3:.6g}m")])
+    for k, (r_p, f0, q) in enumerate(fit.sections, start=1):
+        w0 = 2.0 * np.pi * f0
+        elements.append([
+            (f"Rres{k}_{tag}", f"{r_p:.6g}"),
+            (f"Lres{k}_{tag}", f"{r_p / (w0 * q) * 1e3:.6g}m"),
+            (f"Cres{k}_{tag}", f"{q / (w0 * r_p) * 1e6:.6g}u"),
+        ])
+    lines = [note]
+    for i, parts in enumerate(elements, start=1):
+        next_node = "0" if i == len(elements) else f"n_{tag}_d{i}"
+        lines.extend(f"{name} {node} {next_node} {value}" for name, value in parts)
+        node = next_node
+    return lines
 
 
 def export_spice_netlist(project: IEMProject, output_path: Union[str, Path]) -> Path:
@@ -90,25 +127,7 @@ def export_spice_netlist(project: IEMProject, output_path: Union[str, Path]) -> 
                 lines.append(f"Ln_{tag} n_{tag}_n1 n_{tag}_n2 {xo.notch_l_mh:.6g}m")
                 lines.append(f"Cn_{tag} n_{tag}_n2 0 {xo.notch_c_uf:.6g}u")
 
-        # Driver equivalent electrical model: Rdc + Le + parallel RLC resonance tank
-        n_re = f"n_{tag}_re"
-        n_le = f"n_{tag}_le"
-        lines.append(f"Rdc_{tag} {node_drv} {n_re} {drv.dc_resistance_ohm:.6g}")
-        if drv.inductance_mh > 0:
-            lines.append(f"Le_{tag} {n_re} {n_le} {drv.inductance_mh:.6g}m")
-        else:
-            n_le = n_re
-
-        if drv.impedance_peak_ohm > 0 and drv.resonance_hz > 0 and drv.q_factor > 0:
-            w0 = 2.0 * np.pi * drv.resonance_hz
-            r_p = drv.impedance_peak_ohm
-            l_p = r_p / (w0 * drv.q_factor)
-            c_p = drv.q_factor / (w0 * r_p)
-            lines.append(f"Rres_{tag} {n_le} 0 {r_p:.6g}")
-            lines.append(f"Lres_{tag} {n_le} 0 {l_p * 1e3:.6g}m")
-            lines.append(f"Cres_{tag} {n_le} 0 {c_p * 1e6:.6g}u")
-        else:
-            lines.append(f"Rgnd_{tag} {n_le} 0 1e-6")
+        lines.extend(_spice_driver_lines(project, ch, tag, node_drv))
         lines.append("")
 
     lines.append(".ac dec 100 20 20k")

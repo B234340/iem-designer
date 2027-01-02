@@ -217,6 +217,7 @@ def _damp_ba_resonance_db(
 class _ChannelResponse:
     """Memoized single-channel terms, independent of polarity, gain, and the other channels."""
 
+    z_driver: np.ndarray
     z_ch_abs: np.ndarray
     y_ch: np.ndarray
     p_elec: np.ndarray
@@ -386,6 +387,7 @@ def _compute_channel_response(
     )
     h_acoust = h_path * h_vent
     return _ChannelResponse(
+        z_driver=z_d,
         z_ch_abs=np.abs(z_ch),
         y_ch=1.0 / np.where(np.abs(z_ch) > 1e-12, z_ch, 1e-12 + 0j),
         p_elec=h_elec * h_vent * p_base,
@@ -394,6 +396,12 @@ def _compute_channel_response(
         z_src_acoust=z_src_acoust,
         branch_abcd=build_branch_abcd(freqs, ch.acoustic, env=env) if merged else None,
     )
+
+
+def channel_driver_impedance(project: IEMProject, ch: DriverChannel, freqs: np.ndarray) -> np.ndarray:
+    """Complex driver impedance as simulated in `ch`, including damper and DD cavity effects."""
+    freqs = np.asarray(freqs, dtype=float)
+    return _channel_response(freqs, freqs.tobytes(), ch, project.environment, project.coupler, False).z_driver.copy()
 
 
 def simulate_project(
