@@ -11,6 +11,7 @@ from iem_designer.data.targets import get_target_curve
 from iem_designer.models.project import IEMProject
 
 from .diagnostics import ToleranceResult
+from .io_measurements import find_measurement_file_problems
 from .layout import LayoutAuditResult
 from .synthesizer import SimulationResult, compute_target_error_stats
 
@@ -163,6 +164,14 @@ def export_design_report_html(
         <table><tr><th>Band</th><th>Mean Bias</th></tr>{band_rows}</table>
         """
 
+    file_problems = find_measurement_file_problems(project)
+    files_html = ""
+    if file_problems:
+        files_html = (
+            '<p style="background:#b45309;color:#fff;padding:8px 12px">⚠ 次の測定ファイルを使えないため、'
+            "ドライバの内蔵データで計算しています。<br>" + "<br>".join(html.escape(p) for p in file_problems) + "</p>"
+        )
+
     audit_html = ""
     if layout_audit is not None:
         warn_txt = "OK (no collisions / bounds issues)" if not layout_audit.warnings else "<br>".join(html.escape(w) for w in layout_audit.warnings)
@@ -189,6 +198,7 @@ def export_design_report_html(
 <body>
   <h1>IEM Design Specification — {html.escape(project.name)}</h1>
   <p class="meta">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Coupler: {html.escape(project.coupler.coupler_type)} ({project.coupler.insertion_depth_mm:.1f} mm) | Temp: {project.environment.temperature_c:.1f} °C | Zout: {project.source_impedance_ohm:.2f} Ω | Cable R: {project.cable.resistance_ohm:.2f} Ω</p>
+  {files_html}
   {_render_fr_svg(sim_result, tgt_db, tolerance_res)}
   {tol_html}
   <br>

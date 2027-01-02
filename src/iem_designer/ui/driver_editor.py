@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from iem_designer.engine.io_measurements import channel_measurement_file_problems
 from iem_designer.data import (
     damper_names,
     filter_driver_preset_names,
@@ -659,7 +660,10 @@ class DriverEditorWidget(QWidget):
             z_txt = f"Embedded Z table ({len(d.z_points)} pts)"
         else:
             z_txt = "Analytic RLC model"
-        self.lbl_custom_files.setText(f"FR: {fr_txt}\nZ: {z_txt}")
+        text = f"FR: {fr_txt}\nZ: {z_txt}"
+        for problem in channel_measurement_file_problems(ch):
+            text += f"\n⚠ {problem}（内蔵データで計算中）"
+        self.lbl_custom_files.setText(text)
 
     def _pick_driver_csv(self, kind: str) -> None:
         ch = self._current_channel()

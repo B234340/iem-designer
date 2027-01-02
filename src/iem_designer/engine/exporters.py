@@ -9,6 +9,7 @@ import numpy as np
 
 from iem_designer.models.project import DriverChannel, IEMProject
 
+from .io_measurements import find_measurement_file_problems
 from .impedance_fit import ImpedanceFit, fit_passive_impedance
 from .synthesizer import SimulationResult, channel_driver_impedance
 
@@ -64,6 +65,7 @@ def export_spice_netlist(project: IEMProject, output_path: Union[str, Path]) -> 
         ".title " + project.name,
         "V1 in 0 AC 1",
     ]
+    lines[1:1] = [f"* WARNING: {p} (built-in driver data used)" for p in find_measurement_file_problems(project)]
     node_src = "in"
     r_out = max(float(project.source_impedance_ohm), 1e-6)
     has_cab_r = float(project.cable.resistance_ohm) > 0.0

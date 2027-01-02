@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from iem_designer import __version__
 from iem_designer.data import create_default_project, create_iem_preset, get_target_curve, list_iem_presets
 from iem_designer.engine.exporters import export_bom_csv, export_simulation_fr_txt, export_spice_netlist
+from iem_designer.engine.io_measurements import find_measurement_file_problems
 from iem_designer.engine.layout import (
     audit_driver_layout,
     auto_pack_drivers,
@@ -213,6 +214,14 @@ class MainWindow(QMainWindow):
             "左ドラッグ: 回転 | 右ドラッグ: パン | Ctrl+クリック: 複数選択 | 右クリック: メニュー | M: 移動 | P: 出力面"
         )
         self.lbl_nav_hints.setStyleSheet("color: #94a3b8; font-size: 11px; padding-right: 8px;")
+        self.lbl_file_warning = QLabel()
+        self.lbl_file_warning.setStyleSheet(
+            "background-color: #b45309; color: #ffffff; border-radius: 3px; font-weight: bold; padding: 1px 6px;"
+        )
+        self.lbl_file_warning.hide()
+        self._file_problems: list[str] = []
+        self._file_problem_box: Optional[QMessageBox] = None
+        self.statusBar().addPermanentWidget(self.lbl_file_warning)
         self.statusBar().addPermanentWidget(self.lbl_mode_badge)
         self.statusBar().addPermanentWidget(self.lbl_nav_hints)
 
@@ -969,7 +978,31 @@ class MainWindow(QMainWindow):
         self._sync_main_3d()
         self.recalculate()
 
+    def _refresh_file_warning(self) -> None:
+        """Keep a status-bar warning while measurement files are unusable; pop up once for each new problem."""
+        problems = find_measurement_file_problems(self.project)
+        new = [p for p in problems if p not in self._file_problems]
+        self._file_problems = problems
+        self.lbl_file_warning.setVisible(bool(problems))
+        self.lbl_file_warning.setText(f"⚠ 測定ファイル {len(problems)} 件を使えません（内蔵データで計算中）")
+        self.lbl_file_warning.setToolTip("\n".join(problems))
+        if self._file_problem_box is not None and (new or not problems):
+            self._file_problem_box.close()
+            self._file_problem_box = None
+        if new:
+            self._file_problem_box = QMessageBox(
+                QMessageBox.Icon.Warning,
+                "測定ファイルを使えません",
+                "次の測定ファイルを使えないため、ドライバの内蔵データで計算しています。\n\n"
+                + "\n".join(problems)
+                + "\n\nファイルを元の場所に戻すか、「1. ドライバ」タブで指定し直してください。",
+                QMessageBox.StandardButton.Ok,
+                self,
+            )
+            self._file_problem_box.open()  # does not block loading or calculation
+
     def recalculate(self) -> None:
+        self._refresh_file_warning()
         result = simulate_project(self.project)
         labels = {ch.id: ch.label for ch in self.project.channels}
 

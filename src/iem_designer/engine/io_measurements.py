@@ -1,6 +1,7 @@
 """Measurement file (CSV/REW/AutoEQ) and lightweight STL template loaders."""
 
 from collections import OrderedDict
+from functools import lru_cache
 import re
 import struct
 from pathlib import Path
@@ -98,6 +99,40 @@ def load_fr_file(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray, Option
         p_arr = np.asarray(phases, dtype=float)[order][unique_idx]
         return f_unique, v_unique, p_arr
     return f_unique, v_unique, None
+
+
+@lru_cache(maxsize=256)
+def _file_problem(path: str, mtime_ns: int, size: int) -> Optional[str]:
+    """Why an existing measurement file is unusable, or None (cached until the file changes)."""
+    try:
+        load_fr_file(path)
+    except Exception:
+        return "読み込めません"
+    return None
+
+
+def channel_measurement_file_problems(ch) -> list[str]:
+    """Describe the channel's assigned FR/impedance files that are missing or unreadable."""
+    problems: list[str] = []
+    for kind, path in (("FR", ch.driver.custom_fr_path), ("インピーダンス", ch.driver.custom_z_path)):
+        if not path:
+            continue
+        try:
+            stat = Path(path).stat()
+            reason = _file_problem(str(path), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            reason = "見つかりません"
+        if reason:
+            problems.append(f"{ch.label} の{kind}ファイルが{reason}: {path}")
+    return problems
+
+
+def find_measurement_file_problems(project) -> list[str]:
+    """Unusable measurement files of all enabled channels.
+
+    The simulation falls back to the driver's built-in data for these, so users must be told.
+    """
+    return [p for ch in project.channels if ch.enabled for p in channel_measurement_file_problems(ch)]
 
 
 def smooth_fr(freqs: np.ndarray, db: np.ndarray, fraction: int = 12) -> np.ndarray:
