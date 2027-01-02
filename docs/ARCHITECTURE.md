@@ -24,7 +24,7 @@ iem-designer/
 `engine/synthesizer.py` の `simulate_project()` は、各有効チャンネルに対して次の順で複素応答を計算します。
 
 1. **ドライバ基準特性**:
-   - `driver_impedance()`: 内蔵テーブル / 外部ファイル（位相アンラップ補間または Hilbert 最小位相復元）/ 解析 RLC モデル。
+   - `driver_impedance()`: 内蔵テーブル / 外部ファイル（位相アンラップ補間または Bode の関係式による最小位相復元）/ 解析 RLC モデル。
    - `base_driver_response()`: 同様に基準複素音圧 $P_{\text{base}}(f)$ を生成。
 2. **ダンピング & キャビティ連成**:
    - BA + Knowles ダンパー時は `_damp_ba_resonance_db()` で振動板共振ピークを減衰（最小位相再構成＋インピーダンス側も減衰）。

@@ -30,10 +30,11 @@ def test_detect_high_freq_peaks_synthetic_curve():
 def test_replicate_high_freq_focus_updates_bore_and_reports_peaks():
     proj = create_default_project()
     freqs = np.geomspace(40.0, 16000.0, 200)
-    # Build reference from a perturbed bore length on the same project so exact alignment exists
+    # Reference with clearly different bores: gains restart at 0 dB, so a start within ~0.3 dB may not improve
     target_proj = proj.model_copy(deep=True)
-    target_proj.channels[1].acoustic.tubes[0].length_mm = 13.2
-    target_proj.channels[2].acoustic.tubes[0].length_mm = 9.4
+    for idx, length_mm in ((1, 14.0), (2, 11.0)):
+        target_proj.channels[idx].acoustic.tubes[0].length_mm = length_mm
+        target_proj.channels[idx].acoustic.tubes[0].inner_diameter_mm = 0.9
     ref_db = simulate_project(target_proj, freqs=freqs).total_spl_db
 
     init_bore_mid = proj.channels[1].acoustic.tubes[0].length_mm
@@ -55,7 +56,8 @@ def test_replicate_high_freq_focus_updates_bore_and_reports_peaks():
     new_bore_mid = rep.replicated_project.channels[1].acoustic.tubes[0].length_mm
     new_bore_high = rep.replicated_project.channels[2].acoustic.tubes[0].length_mm
     assert (abs(new_bore_mid - init_bore_mid) >= 0.1) or (abs(new_bore_high - proj.channels[2].acoustic.tubes[0].length_mm) >= 0.1)
-    assert rep.hf_rmse_db < init_hf_rmse
+    assert init_hf_rmse > 1.5
+    assert rep.hf_rmse_db < 0.5 * init_hf_rmse
     assert len(rep.peak_report) >= 1
     assert ">2kHz ピーク一致診断" in rep.recipe_summary
 

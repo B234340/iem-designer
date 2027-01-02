@@ -16,6 +16,7 @@ from iem_designer.models.crossover import CrossoverNetwork
 from iem_designer.models.driver import DriverSpec
 
 from .io_measurements import load_fr_file
+from .phase import bode_phase_rad
 
 _E12 = np.array([1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2])
 _E24 = np.array([
@@ -49,31 +50,10 @@ def step_e_series(value: float, steps: int, series: str = "E12") -> float:
 
 
 def _minimum_phase_rad(log10_f: np.ndarray, mag: np.ndarray, freqs: np.ndarray) -> np.ndarray:
-    """Impedance angle [rad] implied by a magnitude curve (rising |Z| -> inductive, positive angle).
-
-    Bode's gain-phase relation: phi(u0) = (1/pi) * integral of d ln|Z|/du * ln coth(|u - u0| / 2) du, u = ln f.
-    The end slopes continue outside the data; frequencies outside the data get the end angles.
-    """
-    u = np.asarray(log10_f, dtype=float) * np.log(10.0)
-    n_data = 1024
-    h = (u[-1] - u[0]) / n_data
-    mid = u[0] + (np.arange(n_data) + 0.5) * h
-    slope = np.diff(np.interp(np.linspace(u[0], u[-1], n_data + 1), u, np.log(mag))) / h
+    """Impedance angle [rad] implied by a magnitude curve (rising |Z| -> inductive, positive angle)."""
     # Passive one-ports cannot rise or fall faster than an ideal coil or capacitor in the long run
-    n_end = max(int(round(np.log(2.0) / 3.0 / h)), 1)
-    n_pad = int(np.ceil(6.0 / h))
-    slope = np.concatenate([
-        np.full(n_pad, np.clip(np.mean(slope[:n_end]), -1.0, 1.0)),
-        slope,
-        np.full(n_pad, np.clip(np.mean(slope[-n_end:]), -1.0, 1.0)),
-    ])
-    dist = np.abs(np.arange(-n_pad, n_pad + 1)) * h
-    dist[n_pad] = 1.0
-    kernel = -np.log(np.tanh(dist / 2.0)) * h
-    kernel[n_pad] = h * (np.log(4.0 / h) + 1.0)  # exact integral over the singular cell
-    phase = np.convolve(slope, kernel, mode="valid") / np.pi
     limit = np.deg2rad(85.0)
-    return np.clip(np.interp(np.log(freqs), mid, phase), -limit, limit)
+    return np.clip(bode_phase_rad(log10_f, np.log(mag), freqs, max_end_slope=1.0), -limit, limit)
 
 
 def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:

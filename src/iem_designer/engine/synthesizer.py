@@ -37,6 +37,7 @@ from .acoustics import (
 )
 from .circuit import driver_impedance, evaluate_channel_circuit
 from .io_measurements import load_fr_file
+from .phase import bode_phase_rad
 
 
 def _interp_pchip_logx(freqs: np.ndarray, x_pts: np.ndarray, y_pts: np.ndarray) -> np.ndarray:
@@ -55,42 +56,23 @@ def _interp_pchip_logx(freqs: np.ndarray, x_pts: np.ndarray, y_pts: np.ndarray) 
     return np.asarray(interpolator(np.clip(np.log10(freqs), lx_u[0], lx_u[-1])), dtype=float)
 
 
-def _fast_hilbert_imag(x: np.ndarray) -> np.ndarray:
-    """Exact imaginary part of analytic signal via real FFT (matches np.imag(scipy.signal.hilbert(x)))."""
-    n = int(x.shape[0])
-    if n < 2:
-        return np.zeros_like(x, dtype=float)
-    spec = np.fft.rfft(x)
-    spec[0] = 0.0
-    if n % 2 == 0:
-        spec[1:-1] *= -1j
-        spec[-1] = 0.0
-    else:
-        spec[1:] *= -1j
-    return np.fft.irfft(spec, n=n)
-
-
 def minimum_phase_from_magnitude(freqs: np.ndarray, mag_db: np.ndarray) -> np.ndarray:
-    """Estimate causal minimum phase [rad] from magnitude response [dB] via Hilbert transform.
-
-    Pads both ends smoothly in log-frequency space to minimize boundary ringing.
-    """
+    """Causal minimum phase [rad] of a magnitude response [dB] given at ascending `freqs`."""
     freqs = np.asarray(freqs, dtype=float)
-    mag_db = np.asarray(mag_db, dtype=float)
-    if len(freqs) < 4:
-        return np.zeros_like(freqs, dtype=float)
+    ln_mag = np.asarray(mag_db, dtype=float) * (np.log(10.0) / 20.0)
+    # Acoustic roll-offs at the band edges stay within 4th order (24 dB/octave)
+    return bode_phase_rad(np.log10(freqs), ln_mag, freqs, max_end_slope=4.0)
 
-    logf = np.log10(freqs)
-    f_min, f_max = float(logf[0]), float(logf[-1])
-    pad_dec = 1.0
-    n_grid = 2048
-    grid_logf = np.linspace(f_min - pad_dec, f_max + pad_dec, n_grid)
-    grid_db = np.interp(grid_logf, logf, mag_db)
-    ln_mag = grid_db * (np.log(10.0) / 20.0)
 
-    # Minimum phase of a causal system: phi(w) = -Hilbert{ln|H(w)|}
-    min_phase_grid = -_fast_hilbert_imag(ln_mag)
-    return np.interp(logf, grid_logf, min_phase_grid)
+def _magnitude_only_response(freqs: np.ndarray, f_pts: np.ndarray, spl_pts: np.ndarray) -> np.ndarray:
+    """Complex minimum-phase response of magnitude-only data, independent of the requested grid."""
+    mag = 10.0 ** (_interp_pchip_logx(freqs, f_pts, spl_pts) / 20.0)
+    f_lo, f_hi = float(np.min(f_pts)), float(np.max(f_pts))
+    if f_hi <= f_lo:
+        return mag.astype(np.complex128)
+    grid = np.geomspace(f_lo, f_hi, 1025)
+    phase = minimum_phase_from_magnitude(grid, _interp_pchip_logx(grid, f_pts, spl_pts))
+    return mag * np.exp(1j * np.interp(np.log10(freqs), np.log10(grid), phase))
 
 
 @dataclass
@@ -120,8 +102,8 @@ def base_driver_response(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
     """Compute complex pressure response P_base(f) for 1 Vrms input (relative to 20 uPa).
 
     Priority:
-      1. `driver.custom_fr_path` (user-imported CSV/TXT; uses measured phase or Hilbert min-phase)
-      2. `driver.use_measured_fr` and `driver.fr_points` (PCHIP on log-f + Hilbert min-phase)
+      1. `driver.custom_fr_path` (user-imported CSV/TXT; uses measured phase or min-phase)
+      2. `driver.use_measured_fr` and `driver.fr_points` (PCHIP on log-f + min-phase)
       3. Analytic 2nd-order Butterworth band-pass fallback
     """
     freqs = np.asarray(freqs, dtype=float)
@@ -152,23 +134,19 @@ def base_driver_response(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
     if driver.custom_fr_path:
         try:
             f_m, spl_m, phase_m = load_fr_file(driver.custom_fr_path)
-            spl_interp = _interp_pchip_logx(freqs, f_m, spl_m)
-            mag = 10.0 ** (spl_interp / 20.0)
             if phase_m is not None:
+                mag = 10.0 ** (_interp_pchip_logx(freqs, f_m, spl_m) / 20.0)
                 ph = np.interp(np.log10(freqs), np.log10(f_m), np.unwrap(np.deg2rad(phase_m)))
+                result = (mag * np.exp(1j * ph)).astype(np.complex128)
             else:
-                ph = minimum_phase_from_magnitude(freqs, spl_interp)
-            result = (mag * np.exp(1j * ph)).astype(np.complex128)
+                result = _magnitude_only_response(freqs, f_m, spl_m)
         except Exception:
             pass
 
     if result is None and driver.use_measured_fr and driver.fr_points:
         px = np.array([pt[0] for pt in driver.fr_points], dtype=float)
         py = np.array([pt[1] for pt in driver.fr_points], dtype=float)
-        spl_interp = _interp_pchip_logx(freqs, px, py)
-        mag = 10.0 ** (spl_interp / 20.0)
-        ph = minimum_phase_from_magnitude(freqs, spl_interp)
-        result = (mag * np.exp(1j * ph)).astype(np.complex128)
+        result = _magnitude_only_response(freqs, px, py)
 
     if result is None:
         f_low = max(float(driver.low_cutoff_hz), 1.0)
@@ -188,6 +166,9 @@ def base_driver_response(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
         if len(_BASE_FR_CACHE) > _MAX_CACHE_ENTRIES:
             _BASE_FR_CACHE.popitem(last=False)
     return result
+
+
+_DAMPING_GRID_HZ = np.geomspace(20.0, 20000.0, 512)
 
 
 def _damp_ba_resonance_db(
@@ -347,16 +328,20 @@ def _compute_channel_response(
         if d_cached is not None:
             p_base, z_d = d_cached
         else:
-            pb_db = 20.0 * np.log10(np.maximum(np.abs(p_base), 1e-12))
-            pb_db_d = _damp_ba_resonance_db(
-                freqs, pb_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio
+            # Damping is derived on a fixed grid, so optimizer and display grids agree
+            damper = (ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio)
+            log_f, log_grid = np.log10(freqs), np.log10(_DAMPING_GRID_HZ)
+            pb_db = 20.0 * np.log10(np.maximum(np.abs(base_driver_response(_DAMPING_GRID_HZ, ch.driver)), 1e-12))
+            pb_change = _damp_ba_resonance_db(_DAMPING_GRID_HZ, pb_db, *damper) - pb_db
+            pb_phase = minimum_phase_from_magnitude(_DAMPING_GRID_HZ, pb_change)
+            p_base = (
+                p_base
+                * 10.0 ** (np.interp(log_f, log_grid, pb_change) / 20.0)
+                * np.exp(1j * np.interp(log_f, log_grid, pb_phase))
             )
-            p_base = (10.0 ** (pb_db_d / 20.0)) * np.exp(1j * minimum_phase_from_magnitude(freqs, pb_db_d))
-            z_db = 20.0 * np.log10(np.maximum(np.abs(z_d), 0.5))
-            z_db_d = _damp_ba_resonance_db(
-                freqs, z_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio, strength=0.65
-            )
-            z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
+            z_db = 20.0 * np.log10(np.maximum(np.abs(driver_impedance(_DAMPING_GRID_HZ, ch.driver)), 0.5))
+            z_change = _damp_ba_resonance_db(_DAMPING_GRID_HZ, z_db, *damper, strength=0.65) - z_db
+            z_d = z_d * 10.0 ** (np.interp(log_f, log_grid, z_change) / 20.0)
             with _DAMPED_BA_CACHE_LOCK:
                 _DAMPED_BA_CACHE[d_key] = (p_base, z_d)
                 if len(_DAMPED_BA_CACHE) > _MAX_DAMPED_BA_CACHE:
