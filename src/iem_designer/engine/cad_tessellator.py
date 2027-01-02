@@ -3,12 +3,18 @@
 Splits vertices along B-Rep face boundaries so sharp edges (nozzle lip, faceplate seam)
 remain crisp while curved freeform surfaces receive area-weighted smooth normals.
 Results are cached to disk as `.npz` keyed by path, file size, mtime, and curvature setting.
+
+Meshing the bundled shell takes minutes, so its mesh ships next to the STEP file as
+`<name>.mesh.npz` and is used while the STEP content hash still matches. Regenerate it with
+`python -m iem_designer.engine.cad_tessellator assets/templates/IEM.step`.
 """
 
 import hashlib
+import os
+import sys
 import tempfile
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import numpy as np
 
@@ -20,6 +26,51 @@ def _cache_path(step_path: Path, curvature_pts: int) -> Path:
     key = f"{step_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{curvature_pts}|v1"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return CACHE_DIR / f"step_{digest}.npz"
+
+
+_MESH_KEYS = ("vertices", "normals", "faces", "feature_edges")
+
+
+def _step_digest(step_path: Path, curvature_pts: int) -> str:
+    """Content hash, ignoring line-ending differences introduced by git checkouts."""
+    content = step_path.read_bytes().replace(b"\r\n", b"\n")
+    return f"{hashlib.sha256(content).hexdigest()}|{curvature_pts}"
+
+
+def save_npz_atomic(path: Path, compressed: bool = False, **arrays) -> None:
+    """Write an `.npz` via a temp file + rename so readers never observe a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            (np.savez_compressed if compressed else np.savez)(fh, **arrays)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _read_mesh(npz_path: Path, expected_digest: Optional[str] = None) -> Optional[dict]:
+    """Load mesh arrays, or None if the file is missing, damaged, or built from another STEP."""
+    if not npz_path.is_file():
+        return None
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            if expected_digest is not None and str(data["step_digest"]) != expected_digest:
+                return None
+            return {k: data[k] for k in _MESH_KEYS}
+    except Exception:
+        return None
+
+
+def _load_cached_mesh(step_path: Path, curvature_pts: int) -> Optional[dict]:
+    mesh = _read_mesh(_cache_path(step_path, curvature_pts))
+    if mesh is not None:
+        return mesh
+    bundled = step_path.with_suffix(".mesh.npz")
+    if not bundled.is_file():
+        return None
+    return _read_mesh(bundled, _step_digest(step_path, curvature_pts))
 
 
 def tessellate_step_exact(
@@ -42,8 +93,8 @@ def tessellate_step_exact(
         raise FileNotFoundError(f"STEP file not found: {step_path}")
 
     cpath = _cache_path(step_path, curvature_pts)
-    if use_cache and cpath.is_file():
-        data = np.load(cpath)
+    data = _load_cached_mesh(step_path, curvature_pts) if use_cache else None
+    if data is not None:
         verts = data["vertices"]
         norms = data["normals"]
         faces = data["faces"]
@@ -166,14 +217,13 @@ def tessellate_step_exact(
             gmsh.finalize()
 
     if use_cache:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            cpath,
-            vertices=vertices,
-            normals=normals,
-            faces=faces,
-            feature_edges=feature_edges,
-        )
+        try:
+            save_npz_atomic(
+                cpath, compressed=True,
+                vertices=vertices, normals=normals, faces=faces, feature_edges=feature_edges,
+            )
+        except OSError:
+            pass  # cache is optional; the mesh itself is valid
 
     b_min = vertices.min(axis=0).astype(np.float64)
     b_max = vertices.max(axis=0).astype(np.float64)
@@ -190,3 +240,14 @@ def tessellate_step_exact(
         "edge_count": int(len(feature_edges)),
         "cache_hit": False,
     }
+
+
+if __name__ == "__main__":
+    _step = Path(sys.argv[1])
+    _mesh = tessellate_step_exact(_step, curvature_pts=24, use_cache=False)
+    save_npz_atomic(
+        _step.with_suffix(".mesh.npz"),
+        compressed=True,
+        step_digest=np.array(_step_digest(_step, 24)),
+        **{k: _mesh[k] for k in _MESH_KEYS},
+    )

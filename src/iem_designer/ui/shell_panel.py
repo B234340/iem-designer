@@ -4,8 +4,9 @@ from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -435,7 +436,11 @@ class ShellPanel(QWidget):
             self.lbl_audit.setText(self.lbl_audit.text() + f"\nSTL出力: {path}")
 
     def _auto_pack(self) -> None:
-        ok, packed, msg = auto_pack_drivers_checked(self._project, self._shell_summary)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, packed, msg = auto_pack_drivers_checked(self._project, self._shell_summary)
+        finally:
+            QApplication.restoreOverrideCursor()
         if not ok:
             self.lbl_audit.setText(msg)
             QMessageBox.warning(self, "自動配置を中止しました", msg)

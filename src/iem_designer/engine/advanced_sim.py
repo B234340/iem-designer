@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
-from scipy.optimize import least_squares
 
 from iem_designer.models.acoustic import EnvironmentSpec, HelmholtzNotchSpec
 from iem_designer.models.project import IEMProject
@@ -104,6 +103,8 @@ def design_zobel_network(
         rr = simulate_project(work, freqs=f)
         log_z = np.log10(np.maximum(rr.total_impedance_ohm, 0.5))
         return log_z - float(np.median(log_z))
+
+    from scipy.optimize import least_squares  # deferred: slow to import at app startup
 
     sol = least_squares(_res, np.asarray(x0, dtype=float), bounds=(np.asarray(lb), np.asarray(ub)), method="trf", max_nfev=60)
     _apply(sol.x)

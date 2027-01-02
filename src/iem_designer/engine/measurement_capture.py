@@ -1,7 +1,6 @@
 """Farina log-sweep deconvolution and L/R channel matching analysis."""
 
 import numpy as np
-from scipy.signal import fftconvolve
 
 
 def generate_log_sweep(
@@ -38,6 +37,8 @@ def deconvolve_sweep_to_fr(
     f_end: float = 20000.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Deconvolve a recorded log sweep into a 256-point log-spaced FR `(freqs, spl_db)`."""
+    from scipy.signal import fftconvolve  # deferred: slow to import at app startup
+
     ir = fftconvolve(np.asarray(recorded, dtype=float), np.asarray(inverse_filter, dtype=float), mode="full")
     peak_idx = int(np.argmax(np.abs(ir)))
     pre = min(256, peak_idx)

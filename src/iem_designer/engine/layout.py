@@ -3,7 +3,7 @@
 import itertools
 import struct
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Union
 
@@ -1099,6 +1099,65 @@ def _box_fits_inside_cavity(
     return True
 
 
+def _cavity_field_for(shell_summary: Optional[dict], nozzle: np.ndarray, nozzle_dir: np.ndarray):
+    """Cached `CavityField` of the loaded shell mesh (None when it has no enclosed cavity)."""
+    if shell_summary is None or shell_summary.get("mesh_vertices") is None or shell_summary.get("mesh_faces") is None:
+        return None
+    from .layout_optimizer import build_cavity_field
+
+    key = tuple(np.round(np.concatenate([nozzle, nozzle_dir]), 4))
+    cache = shell_summary.setdefault("_cavity_field_cache", {})
+    if key not in cache:
+        cache[key] = build_cavity_field(shell_summary["mesh_vertices"], shell_summary["mesh_faces"], nozzle, nozzle_dir)
+    return cache[key]
+
+
+def _auto_pack_global(
+    project: IEMProject,
+    work: IEMProject,
+    active: list[DriverChannel],
+    shell_summary: Optional[dict],
+    clearance_mm: float,
+    target_bore_lengths_mm: Optional[dict[str, float]],
+) -> Optional[tuple[bool, IEMProject, str]]:
+    """Pack with the global optimizer; None when the shell gives no usable cavity field."""
+    nozzle = np.asarray((work.shell.nozzle_exit_mm + [0.0, 0.0, 0.0])[:3], dtype=float)
+    nozzle_dir = get_nozzle_normal(work)
+    cavity = _cavity_field_for(shell_summary, nozzle, nozzle_dir)
+    if cavity is None:
+        return None
+    from .layout_optimizer import LayoutModel, Tolerances, optimize_layout
+
+    buckets: dict[str, list[int]] = {}
+    for i, ch in enumerate(active):
+        buckets.setdefault(ch.placement.adjacent_group or f"\0{i}", []).append(i)
+    units = [
+        sorted(idx, key=lambda i: (int(active[i].placement.adjacent_order), active[i].id)) for idx in buckets.values()
+    ]
+    tol = Tolerances()
+    model = LayoutModel(
+        active,
+        cavity,
+        nozzle,
+        nozzle_dir,
+        build_nozzle_port_specs(active, nozzle, nozzle_dir, getattr(work.shell, "nozzle_inner_diameter_mm", 4.2)),
+        target_bore_lengths_mm,
+        tol=replace(tol, gap_pref=max(float(clearance_mm), tol.gap_min)),
+        units=units,
+    )
+    sol = optimize_layout(model)
+    for ch, pos, deg in zip(active, sol.pos_mm, sol.euler_deg):
+        ch.placement.x_mm, ch.placement.y_mm, ch.placement.z_mm = (float(v) for v in pos)
+        ch.placement.rot_x_deg, ch.placement.rot_y_deg, ch.placement.yaw_deg = (float(v) for v in deg)
+    if sol.feasible:
+        audit = audit_driver_layout(work, shell_summary)
+        if not audit.collisions and not audit.out_of_bounds:
+            return True, work, ""
+    label = active[model.worst_channel(sol.pos_mm, np.radians(sol.euler_deg))].label
+    msg = f"自動配置を中止しました: '{label}' をシェル内部へはみ出し・干渉なしで収められません。"
+    return False, project.model_copy(deep=True), msg
+
+
 def auto_pack_drivers_checked(
     project: IEMProject,
     shell_summary: Optional[dict] = None,
@@ -1116,6 +1175,11 @@ def auto_pack_drivers_checked(
     if not active:
         return True, work, ""
 
+    solved = _auto_pack_global(project, work, active, shell_summary, clearance_mm, target_bore_lengths_mm)
+    if solved is not None:
+        return solved
+
+    # No enclosed cavity could be derived from the shell: grid search on height map / bounding box
     cavity_map = None
     if shell_summary is not None and shell_summary.get("mesh_vertices") is not None and shell_summary.get("mesh_faces") is not None:
         cache_key = (20, 0.45)

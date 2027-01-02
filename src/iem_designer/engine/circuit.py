@@ -63,8 +63,7 @@ def driver_impedance(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
     (and phase if present).
     """
     freqs = np.asarray(freqs, dtype=float)
-    n_f = int(freqs.shape[0])
-    f_key = (n_f, float(freqs[0]), float(freqs[-1])) if n_f > 0 else (0, 0.0, 0.0)
+    f_key = freqs.tobytes()
     custom_mtime = 0.0
     if driver.custom_z_path:
         try:

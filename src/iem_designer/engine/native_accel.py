@@ -11,9 +11,9 @@ from typing import Optional
 import numpy as np
 
 _LIB_CANDIDATES = (
-    ("_iem_fast_core_v6.dll", "_iem_fast_core_v5.dll", "_iem_fast_core_v4.dll", "_iem_fast_core_v3.dll", "_iem_fast_core_v2.dll", "_iem_fast_core.dll")
+    ("_iem_fast_core_v7.dll", "_iem_fast_core_v6.dll", "_iem_fast_core_v5.dll", "_iem_fast_core_v4.dll", "_iem_fast_core_v3.dll", "_iem_fast_core_v2.dll", "_iem_fast_core.dll")
     if sys.platform == "win32"
-    else ("_iem_fast_core_v6.so", "_iem_fast_core_v5.so", "_iem_fast_core_v4.so", "_iem_fast_core_v3.so", "_iem_fast_core_v2.so", "_iem_fast_core.so")
+    else ("_iem_fast_core_v7.so", "_iem_fast_core_v6.so", "_iem_fast_core_v5.so", "_iem_fast_core_v4.so", "_iem_fast_core_v3.so", "_iem_fast_core_v2.so", "_iem_fast_core.so")
 )
 _LIB_DIR = Path(__file__).resolve().parent
 _LIB_PATH = next((_LIB_DIR / name for name in _LIB_CANDIDATES if (_LIB_DIR / name).is_file()), _LIB_DIR / _LIB_CANDIDATES[0])
@@ -21,6 +21,7 @@ _LIB: Optional[ctypes.CDLL] = None
 
 _dbl_ptr = np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")
 _flt_ptr = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+_cpx_ptr = np.ctypeslib.ndpointer(dtype=np.complex128, flags="C_CONTIGUOUS")
 _i32_ptr = np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")
 
 
@@ -109,17 +110,61 @@ def _load_library() -> Optional[ctypes.CDLL]:
             _dbl_ptr, _dbl_ptr, _dbl_ptr,
         ]
         lib.iem_pick_mesh_plane.restype = ctypes.c_int
+
+        # Added in v7; kernels built from older sources keep working without it
+        if hasattr(lib, "iem_tube_propagation"):
+            lib.iem_tube_propagation.argtypes = [
+                ctypes.c_int, _dbl_ptr,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                _cpx_ptr, _cpx_ptr,
+            ]
+            lib.iem_tube_propagation.restype = None
+            lib.iem_eval_branch_abcd_prop.argtypes = [
+                ctypes.c_int, _dbl_ptr,
+                ctypes.c_int, _dbl_ptr, _dbl_ptr, _cpx_ptr, _cpx_ptr,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                _cpx_ptr,
+            ]
+            lib.iem_eval_branch_abcd_prop.restype = None
+        if hasattr(lib, "iem_layout_cost"):
+            model_types = [
+                _flt_ptr, _i32_ptr, _dbl_ptr, ctypes.c_double,
+                ctypes.c_int, _i32_ptr, _dbl_ptr,
+                ctypes.c_int, _i32_ptr, _dbl_ptr, _dbl_ptr,
+                ctypes.c_int, _i32_ptr, _dbl_ptr,
+                _dbl_ptr, _i32_ptr,
+                ctypes.c_int, _dbl_ptr,
+                ctypes.c_int, _i32_ptr,
+                _dbl_ptr,
+            ]
+            lib.iem_layout_cost.argtypes = [ctypes.c_int, ctypes.c_int, _dbl_ptr, _dbl_ptr, *model_types, _dbl_ptr]
+            lib.iem_layout_anneal.argtypes = [
+                ctypes.c_int, ctypes.c_int, _dbl_ptr, _dbl_ptr, _dbl_ptr,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                _i32_ptr, _i32_ptr, _dbl_ptr,
+                ctypes.c_int, _i32_ptr, _dbl_ptr,
+                ctypes.c_int, *model_types,
+            ]
+            lib.iem_layout_anneal.restype = None
+            lib.iem_layout_cost.restype = None
         return lib
     except Exception:
         return None
 
 
 _LIB = _load_library()
+_HAS_PROPAGATION = _LIB is not None and hasattr(_LIB, "iem_tube_propagation")
+_HAS_LAYOUT_COST = _LIB is not None and hasattr(_LIB, "iem_layout_cost")
 
 
 def is_native_enabled() -> bool:
     """Return True if the compiled C++20 native kernel is loaded."""
     return _LIB is not None
+
+
+def has_native_propagation() -> bool:
+    """Return True if the loaded kernel provides the v7 propagation entry points."""
+    return _HAS_PROPAGATION
 
 
 def native_zk_viscous_factor(z: np.ndarray) -> Optional[np.ndarray]:
@@ -156,6 +201,50 @@ def native_tube_abcd(
         a_re, a_im, b_re, b_im, c_re, c_im, d_re, d_im,
     )
     return a_re + 1j * a_im, b_re + 1j * b_im, c_re + 1j * c_im, d_re + 1j * d_im
+
+
+def native_tube_propagation(
+    freqs: np.ndarray,
+    radius_m: float,
+    rho: float,
+    c: float,
+    mu: float,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Return length-independent `(gamma, z_char)` for a cylindrical bore, or None if unavailable."""
+    if not _HAS_PROPAGATION:
+        return None
+    fc = np.ascontiguousarray(freqs, dtype=np.float64)
+    gamma = np.empty(fc.shape[0], dtype=np.complex128)
+    z_char = np.empty(fc.shape[0], dtype=np.complex128)
+    _LIB.iem_tube_propagation(fc.shape[0], fc, float(radius_m), float(rho), float(c), float(mu), gamma, z_char)
+    return gamma, z_char
+
+
+def native_eval_branch_abcd_prop(
+    freqs: np.ndarray,
+    seg_lens_m: np.ndarray,
+    seg_rads_m: np.ndarray,
+    propagation: list[tuple[np.ndarray, np.ndarray]],
+    damper_r_knowles: float,
+    damper_pos_ratio: float,
+    rho: float,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Branch ABCD from precomputed per-segment `(gamma, z_char)` terms, or None if unavailable."""
+    if not _HAS_PROPAGATION:
+        return None
+    fc = np.ascontiguousarray(freqs, dtype=np.float64)
+    lens = np.ascontiguousarray(seg_lens_m, dtype=np.float64)
+    rads = np.ascontiguousarray(seg_rads_m, dtype=np.float64)
+    n = fc.shape[0]
+    n_segs = lens.shape[0]
+    gammas = np.array([p[0] for p in propagation], dtype=np.complex128).reshape(n_segs, n)
+    zchars = np.array([p[1] for p in propagation], dtype=np.complex128).reshape(n_segs, n)
+    out = np.empty((4, n), dtype=np.complex128)
+    _LIB.iem_eval_branch_abcd_prop(
+        n, fc, n_segs, lens, rads, gammas, zchars,
+        float(damper_r_knowles), float(damper_pos_ratio), float(rho), out,
+    )
+    return out[0], out[1], out[2], out[3]
 
 
 def native_eval_branch_abcd(
@@ -400,3 +489,30 @@ def native_pick_mesh_plane(
         "hit_point": out_hit,
         "patch_count": cnt,
     }
+
+
+def has_native_layout() -> bool:
+    """Return True if the loaded kernel provides the `layout_optimizer` entry points."""
+    return _HAS_LAYOUT_COST
+
+
+def native_layout_cost(pos: np.ndarray, euler: np.ndarray, model_args: tuple) -> np.ndarray:
+    """Cost of `(B, N, 3)` poses; `model_args` is the fixed geometry from `LayoutModel.native_args`."""
+    out = np.empty(len(pos), dtype=np.float64)
+    _LIB.iem_layout_cost(
+        pos.shape[0], pos.shape[1],
+        np.ascontiguousarray(pos, dtype=np.float64), np.ascontiguousarray(euler, dtype=np.float64),
+        *model_args, out,
+    )
+    return out
+
+
+def native_layout_anneal(
+    upos: np.ndarray, ueul: np.ndarray, iterations: int, dense_from: int, seed: int, unit_args: tuple, model_args: tuple
+) -> np.ndarray:
+    """Anneal `(chains, units, 3)` poses in place to the best of each chain; returns their costs."""
+    out = np.empty(len(upos), dtype=np.float64)
+    _LIB.iem_layout_anneal(
+        upos.shape[0], upos.shape[1], upos, ueul, out, int(iterations), int(dense_from), int(seed), *unit_args, *model_args
+    )
+    return out

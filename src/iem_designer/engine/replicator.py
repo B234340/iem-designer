@@ -6,8 +6,6 @@ import threading
 from typing import Callable, Iterable, Optional
 
 import numpy as np
-from scipy.optimize import least_squares
-from scipy.signal import find_peaks
 
 _HF_RESIDUAL_CTX_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _HF_RESIDUAL_CTX_LOCK = threading.Lock()
@@ -96,6 +94,8 @@ def detect_high_freq_peaks(
         return []
     sub_y = y[sub_idx]
     min_dist = max(sub_idx.size // 25, 2)
+    from scipy.signal import find_peaks  # deferred: slow to import at app startup
+
     peaks, props = find_peaks(sub_y, prominence=min_prominence_db, distance=min_dist)
     out: list[dict] = []
     proms = props.get("prominences", np.zeros(len(peaks), dtype=float))
@@ -226,6 +226,8 @@ def build_hf_peak_aware_residuals(
             _HF_RESIDUAL_CTX_CACHE.move_to_end(ctx_key)
 
     if ctx is None:
+        from scipy.signal import find_peaks
+
         log2_f = np.log2(np.maximum(f, 1.0))
 
         # Perceptual frequency weights: boost 2–8 kHz ear-sensitive zone and 8–16 kHz treble
@@ -433,7 +435,7 @@ def _optimize_polarities_for_ref(
         combo = (False,) + tail
         for ch_i, inv in zip(active_idx, combo):
             project.channels[ch_i].invert_polarity = inv
-        sim = simulate_project(project, freqs=freqs)
+        sim = simulate_project(project, freqs=freqs, residual_only=True, need_group_delay=phase_coherence_focus)
         sim_aligned = _align_sim_to_ref_global(freqs, sim.total_spl_db, ref_aligned)
         res = build_hf_peak_aware_residuals(freqs, sim_aligned, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
         if phase_coherence_focus:
@@ -744,6 +746,8 @@ def replicate_iem_from_fr(
     """Reverse-engineer crossover RLC (incl. 2nd-order & notch), polarity, bores, and dampers."""
     from concurrent.futures import ThreadPoolExecutor
 
+    from scipy.optimize import least_squares
+
     def _emit(msg: str) -> None:
         if progress_cb is not None:
             progress_cb(msg)
@@ -818,7 +822,7 @@ def replicate_iem_from_fr(
                 def _c_res(vec):
                     _check_cancel(cancel_event)
                     _apply_decision_vec(vec, c_specs, cproj)
-                    rr = simulate_project(cproj, freqs=coarse_f)
+                    rr = simulate_project(cproj, freqs=coarse_f, residual_only=True, need_group_delay=phase_coherence_focus)
                     rr_al = _align_sim_to_ref_global(coarse_f, rr.total_spl_db, coarse_ref)
                     rv = build_hf_peak_aware_residuals(coarse_f, rr_al, coarse_ref, coarse_pks, high_freq_focus=high_freq_focus)
                     if phase_coherence_focus:
@@ -889,7 +893,7 @@ def replicate_iem_from_fr(
 
     # Stage 2: Joint continuous least-squares optimization (keep better of original vs upgraded topology)
     def _eval_weighted_cost(proj: IEMProject) -> float:
-        r = simulate_project(proj, freqs=freqs)
+        r = simulate_project(proj, freqs=freqs, residual_only=True, need_group_delay=phase_coherence_focus)
         r_al = _align_sim_to_ref_global(freqs, r.total_spl_db, ref_aligned)
         res = build_hf_peak_aware_residuals(freqs, r_al, ref_aligned, ref_peaks, high_freq_focus=high_freq_focus)
         if phase_coherence_focus:
@@ -958,7 +962,7 @@ def replicate_iem_from_fr(
         def _b_res(vec: np.ndarray) -> np.ndarray:
             _check_cancel(cancel_event)
             _apply_decision_vec(vec, b_specs, proj_branch)
-            r = simulate_project(proj_branch, freqs=opt_freqs)
+            r = simulate_project(proj_branch, freqs=opt_freqs, residual_only=True, need_group_delay=phase_coherence_focus)
             r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
             rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
             if phase_coherence_focus:
@@ -1067,7 +1071,7 @@ def replicate_iem_from_fr(
                 def _n_res(vec):
                     _check_cancel(cancel_event)
                     _apply_decision_vec(vec, n_specs, notch_backup)
-                    r = simulate_project(notch_backup, freqs=opt_freqs)
+                    r = simulate_project(notch_backup, freqs=opt_freqs, residual_only=True, need_group_delay=phase_coherence_focus)
                     r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
                     rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
                     if phase_coherence_focus:
@@ -1147,7 +1151,7 @@ def replicate_iem_from_fr(
             def _p_res(vec):
                 _check_cancel(cancel_event)
                 _apply_decision_vec(vec, p_specs, work)
-                r = simulate_project(work, freqs=opt_freqs)
+                r = simulate_project(work, freqs=opt_freqs, residual_only=True, need_group_delay=phase_coherence_focus)
                 r_al = _align_sim_to_ref_global(opt_freqs, r.total_spl_db, opt_ref_aligned)
                 rv = build_hf_peak_aware_residuals(opt_freqs, r_al, opt_ref_aligned, opt_ref_peaks, high_freq_focus=high_freq_focus)
                 if phase_coherence_focus:

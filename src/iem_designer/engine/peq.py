@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.optimize import least_squares
 
 
 @dataclass
@@ -88,6 +87,8 @@ def fit_peq_to_target(
         for i in range(0, len(x), 3):
             eq = eq + _peaking_eq_db(f_fit, 10.0 ** x[i], x[i + 1], 10.0 ** x[i + 2])
         return (eq - diff_fit)
+
+    from scipy.optimize import least_squares  # deferred: slow to import at app startup
 
     sol = least_squares(
         _res,

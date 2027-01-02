@@ -16,7 +16,6 @@ import threading
 from typing import Optional
 
 import numpy as np
-from scipy.special import jv
 
 _COUPLER_Y_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray]]" = OrderedDict()
 _COUPLER_Y_CACHE_LOCK = threading.Lock()
@@ -31,11 +30,14 @@ _REF_SPOUT_CACHE_LOCK = threading.Lock()
 _MAX_REF_SPOUT_CACHE = 64
 
 
-def _freq_cache_key(freqs: np.ndarray) -> tuple[int, float, float, float]:
-    n = int(freqs.shape[0])
-    if n == 0:
-        return (0, 0.0, 0.0, 0.0)
-    return (n, float(freqs[0]), float(freqs[n // 2]), float(freqs[-1]))
+_TUBE_PROP_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+_TUBE_PROP_CACHE_LOCK = threading.Lock()
+_MAX_TUBE_PROP_CACHE = 256
+
+
+def _freq_cache_key(freqs: np.ndarray) -> bytes:
+    """Exact key: grids sharing only length and endpoints (linear vs log) must not collide."""
+    return freqs.tobytes()
 
 from iem_designer.models.acoustic import (
     AcousticPath,
@@ -48,7 +50,14 @@ from iem_designer.models.acoustic import (
     VentSpec,
 )
 
-from .native_accel import is_native_enabled, native_eval_branch_abcd, native_tube_abcd
+from .native_accel import (
+    has_native_propagation,
+    is_native_enabled,
+    native_eval_branch_abcd,
+    native_eval_branch_abcd_prop,
+    native_tube_abcd,
+    native_tube_propagation,
+)
 
 # Reference air constants (dry air, 23 °C, 101.325 kPa)
 RHO_AIR = 1.192  # kg/m^3
@@ -90,6 +99,8 @@ def air_properties(env: Optional[EnvironmentSpec] = None) -> tuple[float, float,
 
 def _zk_viscous_factor(z: np.ndarray) -> np.ndarray:
     """Compute Zwikker-Kosten factor `F(z) = 2 * J1(z) / (z * J0(z))` with overflow safety."""
+    from scipy.special import jv  # deferred: only needed when the native kernel is unavailable
+
     abs_z = np.abs(z)
     out = np.empty_like(z, dtype=np.complex128)
     small = abs_z < 35.0
@@ -108,20 +119,44 @@ def _zk_viscous_factor(z: np.ndarray) -> np.ndarray:
     return out
 
 
-def _tube_abcd(
+def _tube_propagation(
     freqs: np.ndarray,
-    length_m: float,
     radius_m: float,
-    rho: float = RHO_AIR,
-    c: float = C_SOUND,
-    mu: float = 1.827e-5,
-) -> ABCD:
-    """Return ABCD transfer matrix elements using exact Zwikker-Kosten cylindrical wave model."""
-    if is_native_enabled():
-        res = native_tube_abcd(freqs, length_m, radius_m, rho, c, mu)
-        if res is not None:
-            return res
+    rho: float,
+    c: float,
+    mu: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached `(gamma, z_char)` for a bore radius.
 
+    The Bessel evaluation dominates the tube model but does not depend on tube length, so bore-length
+    and damper changes (most optimizer steps) can reuse it.
+    """
+    native = is_native_enabled()
+    cache_key = (native, _freq_cache_key(freqs), float(radius_m), float(rho), float(c), float(mu))
+    with _TUBE_PROP_CACHE_LOCK:
+        cached = _TUBE_PROP_CACHE.get(cache_key)
+        if cached is not None:
+            _TUBE_PROP_CACHE.move_to_end(cache_key)
+            return cached
+
+    out = native_tube_propagation(freqs, radius_m, rho, c, mu) if native else None
+    if out is None:
+        out = _tube_propagation_py(freqs, radius_m, rho, c, mu)
+    with _TUBE_PROP_CACHE_LOCK:
+        _TUBE_PROP_CACHE[cache_key] = out
+        if len(_TUBE_PROP_CACHE) > _MAX_TUBE_PROP_CACHE:
+            _TUBE_PROP_CACHE.popitem(last=False)
+    return out
+
+
+def _tube_propagation_py(
+    freqs: np.ndarray,
+    radius_m: float,
+    rho: float,
+    c: float,
+    mu: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """SciPy reference implementation of the Zwikker-Kosten propagation terms."""
     omega = 2.0 * np.pi * freqs
     area = np.pi * radius_m * radius_m
 
@@ -144,7 +179,23 @@ def _tube_abcd(
 
     gamma_prop = np.sqrt(z_per_m * y_per_m)
     z_char = np.sqrt(z_per_m / np.where(np.abs(y_per_m) > 1e-30, y_per_m, 1e-30 + 0j))
+    return gamma_prop, z_char
 
+def _tube_abcd(
+    freqs: np.ndarray,
+    length_m: float,
+    radius_m: float,
+    rho: float = RHO_AIR,
+    c: float = C_SOUND,
+    mu: float = 1.827e-5,
+) -> ABCD:
+    """Return ABCD transfer matrix elements using exact Zwikker-Kosten cylindrical wave model."""
+    if is_native_enabled():
+        res = native_tube_abcd(freqs, length_m, radius_m, rho, c, mu)
+        if res is not None:
+            return res
+
+    gamma_prop, z_char = _tube_propagation(freqs, radius_m, rho, c, mu)
     gl = gamma_prop * length_m
     # Guard extreme attenuation args against cosh/sinh overflow
     gl = np.complex128(np.clip(np.real(gl), -60.0, 60.0)) + 1j * np.imag(gl)
@@ -261,16 +312,27 @@ def build_branch_abcd(
     if is_native_enabled() and not hn.enabled:
         seg_lens_m = np.array([float(seg.length_mm) * 1e-3 for seg in path.tubes], dtype=np.float64)
         seg_rads_m = np.array([max(float(seg.inner_diameter_mm) * 0.5e-3, 0.1e-3) for seg in path.tubes], dtype=np.float64)
-        res = native_eval_branch_abcd(
-            freqs,
-            seg_lens_m,
-            seg_rads_m,
-            float(path.damper_resistance_ohm),
-            float(path.damper_position_ratio),
-            rho,
-            c,
-            mu,
-        )
+        if has_native_propagation():
+            res = native_eval_branch_abcd_prop(
+                freqs,
+                seg_lens_m,
+                seg_rads_m,
+                [_tube_propagation(freqs, float(r), rho, c, mu) for r in seg_rads_m],
+                float(path.damper_resistance_ohm),
+                float(path.damper_position_ratio),
+                rho,
+            )
+        else:  # kernel built before v7
+            res = native_eval_branch_abcd(
+                freqs,
+                seg_lens_m,
+                seg_rads_m,
+                float(path.damper_resistance_ohm),
+                float(path.damper_position_ratio),
+                rho,
+                c,
+                mu,
+            )
         if res is not None:
             with _BRANCH_ABCD_CACHE_LOCK:
                 _BRANCH_ABCD_CACHE[cache_key] = res

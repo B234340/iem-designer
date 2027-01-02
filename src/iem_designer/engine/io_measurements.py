@@ -339,7 +339,7 @@ def load_step_summary(path: Union[str, Path], max_sample_points: int = 4000) -> 
                     "feature_edges": zf["feature_edges"],
                 }
     except Exception:
-        cache_path = None
+        pass  # missing or damaged cache: rebuild below and overwrite it
 
     text = file_path.read_text(encoding="utf-8", errors="ignore")
 
@@ -387,7 +387,7 @@ def load_step_summary(path: Union[str, Path], max_sample_points: int = 4000) -> 
 
     mesh_data = None
     try:
-        from .cad_tessellator import tessellate_step_exact
+        from .cad_tessellator import save_npz_atomic, tessellate_step_exact
 
         mesh_data = tessellate_step_exact(file_path, curvature_pts=24)
     except Exception:
@@ -396,7 +396,6 @@ def load_step_summary(path: Union[str, Path], max_sample_points: int = 4000) -> 
     if mesh_data is not None:
         if cache_path is not None:
             try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
                 meta_str = json.dumps({
                     "solid_names": solid_names,
                     "cylinders_mm": cylinders_sorted,
@@ -404,7 +403,7 @@ def load_step_summary(path: Union[str, Path], max_sample_points: int = 4000) -> 
                     "suggested_nozzle_od_mm": od_candidates,
                     "triangle_count": int(mesh_data["triangle_count"]),
                 })
-                np.savez(
+                save_npz_atomic(
                     cache_path,
                     vertices=np.asarray(mesh_data["vertices"], dtype=np.float32),
                     normals=np.asarray(mesh_data["normals"], dtype=np.float32),

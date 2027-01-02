@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from itertools import product
 
 import numpy as np
-from scipy.signal import hilbert
 
 from iem_designer.data.targets import get_target_curve
 from iem_designer.models.project import IEMProject
@@ -56,7 +55,7 @@ def find_optimal_polarities(
         pols = [False] + list(tail)
         for ch_i, inv in zip(search_idx, pols):
             work.channels[ch_i].invert_polarity = inv
-        res = simulate_project(work, freqs=freqs)
+        res = simulate_project(work, freqs=freqs, residual_only=True, need_group_delay=False)
         err = res.total_spl_db - target_db
         rmse = float(np.sqrt(np.mean(err * err)))
         max_dip = float(np.min(err))
@@ -122,7 +121,7 @@ def run_monte_carlo_tolerance(
             if damp0 > 0:
                 ch.acoustic.damper_resistance_ohm = damp0 * float(1.0 + rng.normal(0.0, 0.08))
 
-        res = simulate_project(work, freqs=freqs)
+        res = simulate_project(work, freqs=freqs, residual_only=True, need_group_delay=False)
         curves.append(res.total_spl_db)
 
     mat = np.vstack(curves)
@@ -248,6 +247,8 @@ def compute_impulse_and_step(
         if p_ch.size == result.freqs.size:
             ir_c = _complex_to_impulse(result.freqs, p_ch, fs=fs, n_fft=n_fft, pre_delay_ms=0.5)
             ch_impulses[ch_id] = ir_c[:n_win] / peak_val
+
+    from scipy.signal import hilbert  # deferred: slow to import at app startup
 
     env = np.abs(hilbert(ir_norm))
     i_pk = int(np.argmax(env))

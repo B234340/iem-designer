@@ -528,7 +528,11 @@ class MainWindow(QMainWindow):
             self.act_tb_move.setChecked(True)
 
     def _run_auto_pack(self) -> None:
-        ok, packed, msg = auto_pack_drivers_checked(self.project, self.shell_panel._shell_summary)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, packed, msg = auto_pack_drivers_checked(self.project, self.shell_panel._shell_summary)
+        finally:
+            QApplication.restoreOverrideCursor()
         if not ok:
             self.statusBar().showMessage(msg)
             QMessageBox.warning(self, "自動配置を中止しました", msg)

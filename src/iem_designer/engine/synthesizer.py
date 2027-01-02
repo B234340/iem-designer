@@ -14,12 +14,17 @@ _DAMPED_BA_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray]]" = OrderedD
 _DAMPED_BA_CACHE_LOCK = threading.Lock()
 _MAX_DAMPED_BA_CACHE = 256
 
+_CHANNEL_CACHE: "OrderedDict[tuple, _ChannelResponse]" = OrderedDict()
+_CHANNEL_CACHE_LOCK = threading.Lock()
+_MAX_CHANNEL_CACHE = 512
+
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
 
+from iem_designer.models.acoustic import CouplerSpec, EnvironmentSpec
 from iem_designer.models.driver import DriverSpec, DriverType
-from iem_designer.models.project import IEMProject
+from iem_designer.models.project import DriverChannel, IEMProject
 
 from .acoustics import (
     BA_DRIVER_Z_ACOUST_MKS,
@@ -118,8 +123,7 @@ def base_driver_response(freqs: np.ndarray, driver: DriverSpec) -> np.ndarray:
       3. Analytic 2nd-order Butterworth band-pass fallback
     """
     freqs = np.asarray(freqs, dtype=float)
-    n_f = int(freqs.shape[0])
-    f_key = (n_f, float(freqs[0]), float(freqs[-1])) if n_f > 0 else (0, 0.0, 0.0)
+    f_key = freqs.tobytes()
     custom_mtime = 0.0
     if driver.custom_fr_path:
         try:
@@ -207,11 +211,198 @@ def _damp_ba_resonance_db(
     return mag_db - (float(strength) * alpha * prox) * excess
 
 
+@dataclass(frozen=True)
+class _ChannelResponse:
+    """Memoized single-channel terms, independent of polarity, gain, and the other channels."""
+
+    z_ch_abs: np.ndarray
+    y_ch: np.ndarray
+    p_elec: np.ndarray
+    h_acoust: np.ndarray
+    acoustic_db: np.ndarray
+    branch_abcd: Optional[tuple]
+
+
+def _file_mtime(path: Optional[str]) -> float:
+    if not path:
+        return 0.0
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+def _channel_cache_key(
+    freq_key: bytes,
+    ch: DriverChannel,
+    env: EnvironmentSpec,
+    coupler: CouplerSpec,
+    merged: bool,
+) -> tuple:
+    """Key covering every input of `_compute_channel_response`."""
+    d = ch.driver
+    ac = ch.acoustic
+    return (
+        freq_key,
+        merged,
+        d.id,
+        d.driver_type,
+        d.custom_fr_path,
+        _file_mtime(d.custom_fr_path),
+        d.custom_z_path,
+        _file_mtime(d.custom_z_path),
+        d.use_measured_fr,
+        tuple(map(tuple, d.fr_points)),
+        tuple(map(tuple, d.z_points)),
+        d.sensitivity_db_spl_at_1v,
+        d.dc_resistance_ohm,
+        d.inductance_mh,
+        d.resonance_hz,
+        d.q_factor,
+        d.impedance_peak_ohm,
+        d.low_cutoff_hz,
+        d.high_cutoff_hz,
+        d.pkg_length_mm,
+        tuple(ch.crossover.__dict__.items()),
+        tuple((t.length_mm, t.inner_diameter_mm) for t in ac.tubes),
+        ac.damper_resistance_ohm,
+        ac.damper_position_ratio,
+        tuple(ac.vent.__dict__.items()),
+        tuple(ac.dd_cavity.__dict__.items()),
+        tuple(ac.helmholtz_notch.__dict__.items()),
+        tuple(env.__dict__.items()),
+        tuple(coupler.__dict__.items()),
+    )
+
+
+def _channel_response(
+    freqs: np.ndarray,
+    freq_key: bytes,
+    ch: DriverChannel,
+    env: EnvironmentSpec,
+    coupler: CouplerSpec,
+    merged: bool,
+) -> _ChannelResponse:
+    """Cached `_compute_channel_response`: optimizer steps usually alter a single channel."""
+    key = _channel_cache_key(freq_key, ch, env, coupler, merged)
+    with _CHANNEL_CACHE_LOCK:
+        cached = _CHANNEL_CACHE.get(key)
+        if cached is not None:
+            _CHANNEL_CACHE.move_to_end(key)
+            return cached
+    out = _compute_channel_response(freqs, ch, env, coupler, merged)
+    with _CHANNEL_CACHE_LOCK:
+        _CHANNEL_CACHE[key] = out
+        if len(_CHANNEL_CACHE) > _MAX_CHANNEL_CACHE:
+            _CHANNEL_CACHE.popitem(last=False)
+    return out
+
+
+def _compute_channel_response(
+    freqs: np.ndarray,
+    ch: DriverChannel,
+    env: EnvironmentSpec,
+    coupler: CouplerSpec,
+    merged: bool,
+) -> _ChannelResponse:
+    n = freqs.shape[0]
+    is_ba = ch.driver.driver_type == DriverType.BA
+    z_src_acoust = (
+        BA_DRIVER_Z_ACOUST_MKS
+        if ch.driver.driver_type in (DriverType.BA, DriverType.EST)
+        else DD_DRIVER_Z_ACOUST_MKS
+    )
+    z_d = driver_impedance(freqs, ch.driver)
+    p_base = base_driver_response(freqs, ch.driver)
+    if is_ba and ch.acoustic.damper_resistance_ohm > 0.0:
+        d_key = (
+            freqs.tobytes(),
+            ch.driver.id,
+            ch.driver.custom_fr_path or "",
+            ch.driver.custom_z_path or "",
+            bool(ch.driver.use_measured_fr),
+            tuple(map(tuple, ch.driver.fr_points)),
+            tuple(map(tuple, ch.driver.z_points)),
+            _file_mtime(ch.driver.custom_fr_path),
+            _file_mtime(ch.driver.custom_z_path),
+            float(ch.driver.sensitivity_db_spl_at_1v),
+            float(ch.driver.dc_resistance_ohm),
+            float(ch.driver.inductance_mh),
+            float(ch.driver.resonance_hz),
+            float(ch.driver.q_factor),
+            float(ch.driver.impedance_peak_ohm),
+            float(ch.driver.low_cutoff_hz),
+            float(ch.driver.high_cutoff_hz),
+            round(float(ch.acoustic.damper_resistance_ohm), 4),
+            round(float(ch.acoustic.damper_position_ratio), 4),
+        )
+        with _DAMPED_BA_CACHE_LOCK:
+            d_cached = _DAMPED_BA_CACHE.get(d_key)
+            if d_cached is not None:
+                _DAMPED_BA_CACHE.move_to_end(d_key)
+        if d_cached is not None:
+            p_base, z_d = d_cached
+        else:
+            pb_db = 20.0 * np.log10(np.maximum(np.abs(p_base), 1e-12))
+            pb_db_d = _damp_ba_resonance_db(
+                freqs, pb_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio
+            )
+            p_base = (10.0 ** (pb_db_d / 20.0)) * np.exp(1j * minimum_phase_from_magnitude(freqs, pb_db_d))
+            z_db = 20.0 * np.log10(np.maximum(np.abs(z_d), 0.5))
+            z_db_d = _damp_ba_resonance_db(
+                freqs, z_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio, strength=0.65
+            )
+            z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
+            with _DAMPED_BA_CACHE_LOCK:
+                _DAMPED_BA_CACHE[d_key] = (p_base, z_d)
+                if len(_DAMPED_BA_CACHE) > _MAX_DAMPED_BA_CACHE:
+                    _DAMPED_BA_CACHE.popitem(last=False)
+
+    h_dd_cav = np.ones(n, dtype=np.complex128)
+    if ch.acoustic.dd_cavity.enabled:
+        h_dd_cav, h_dd_mech = evaluate_dd_cavity_coupling(
+            freqs,
+            ch.acoustic.dd_cavity,
+            resonance_hz=ch.driver.resonance_hz,
+            q_factor=ch.driver.q_factor,
+            pkg_length_mm=ch.driver.pkg_length_mm,
+            env=env,
+        )
+        omega_ch = 2.0 * np.pi * freqs
+        z_blocked = float(ch.driver.dc_resistance_ohm) + 1j * omega_ch * (float(ch.driver.inductance_mh) * 1e-3)
+        z_motional = z_d - z_blocked
+        z_d_coupled = z_blocked + z_motional * h_dd_mech
+        r_floor = 0.5 * float(ch.driver.dc_resistance_ohm)
+        z_d = np.maximum(np.real(z_d_coupled), r_floor) + 1j * np.imag(z_d_coupled)
+
+    h_elec, z_ch = evaluate_channel_circuit(freqs, z_d, ch.crossover)
+    h_vent = evaluate_vent_transfer(freqs, ch.acoustic.vent, env=env) * h_dd_cav
+
+    h_path = evaluate_acoustic_path(
+        freqs, ch.acoustic, coupler=coupler, env=env, driver_z_acoust_mks=z_src_acoust
+    )
+    h_acoust = h_path * h_vent
+    return _ChannelResponse(
+        z_ch_abs=np.abs(z_ch),
+        y_ch=1.0 / np.where(np.abs(z_ch) > 1e-12, z_ch, 1e-12 + 0j),
+        p_elec=h_elec * h_vent * p_base,
+        h_acoust=h_acoust,
+        acoustic_db=20.0 * np.log10(np.maximum(np.abs(h_acoust), 1e-12)),
+        branch_abcd=build_branch_abcd(freqs, ch.acoustic, env=env) if merged else None,
+    )
+
+
 def simulate_project(
     project: IEMProject,
     freqs: Optional[np.ndarray] = None,
+    residual_only: bool = False,
+    need_group_delay: bool = True,
 ) -> SimulationResult:
-    """Simulate full multi-driver IEM response including source impedance loading."""
+    """Simulate full multi-driver IEM response including source impedance loading.
+
+    `residual_only=True` is for optimizer inner loops: it fills only SPL, impedance magnitude and
+    complex pressures (plus group delay when `need_group_delay`), with values identical to a full run.
+    """
     if freqs is None:
         freqs = np.geomspace(20.0, 20000.0, 512)
     else:
@@ -245,103 +436,25 @@ def simulate_project(
     per_channel_direct: list[tuple[str, np.ndarray]] = []
     merge_groups: dict[str, list[tuple[str, tuple, np.ndarray]]] = {}
 
+    freq_key = freqs.tobytes()
     for ch in active_channels:
-        is_ba = ch.driver.driver_type == DriverType.BA
-        z_src_acoust = (
-            BA_DRIVER_Z_ACOUST_MKS
-            if ch.driver.driver_type in (DriverType.BA, DriverType.EST)
-            else DD_DRIVER_Z_ACOUST_MKS
-        )
-        z_d = driver_impedance(freqs, ch.driver)
-        p_base = base_driver_response(freqs, ch.driver)
-        if is_ba and ch.acoustic.damper_resistance_ohm > 0.0:
-            d_key = (
-                (n, float(freqs[0]), float(freqs[-1])),
-                ch.driver.id,
-                ch.driver.custom_fr_path or "",
-                ch.driver.custom_z_path or "",
-                bool(ch.driver.use_measured_fr),
-                len(ch.driver.fr_points),
-                len(ch.driver.z_points),
-                float(ch.driver.sensitivity_db_spl_at_1v),
-                float(ch.driver.dc_resistance_ohm),
-                float(ch.driver.inductance_mh),
-                float(ch.driver.resonance_hz),
-                float(ch.driver.q_factor),
-                float(ch.driver.impedance_peak_ohm),
-                float(ch.driver.low_cutoff_hz),
-                float(ch.driver.high_cutoff_hz),
-                round(float(ch.acoustic.damper_resistance_ohm), 4),
-                round(float(ch.acoustic.damper_position_ratio), 4),
-            )
-            with _DAMPED_BA_CACHE_LOCK:
-                d_cached = _DAMPED_BA_CACHE.get(d_key)
-                if d_cached is not None:
-                    _DAMPED_BA_CACHE.move_to_end(d_key)
-            if d_cached is not None:
-                p_base, z_d = d_cached
-            else:
-                pb_db = 20.0 * np.log10(np.maximum(np.abs(p_base), 1e-12))
-                pb_db_d = _damp_ba_resonance_db(
-                    freqs, pb_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio
-                )
-                p_base = (10.0 ** (pb_db_d / 20.0)) * np.exp(1j * minimum_phase_from_magnitude(freqs, pb_db_d))
-                z_db = 20.0 * np.log10(np.maximum(np.abs(z_d), 0.5))
-                z_db_d = _damp_ba_resonance_db(
-                    freqs, z_db, ch.acoustic.damper_resistance_ohm, ch.acoustic.damper_position_ratio, strength=0.65
-                )
-                z_d = (10.0 ** (z_db_d / 20.0)) * np.exp(1j * np.angle(z_d))
-                with _DAMPED_BA_CACHE_LOCK:
-                    _DAMPED_BA_CACHE[d_key] = (p_base, z_d)
-                    if len(_DAMPED_BA_CACHE) > _MAX_DAMPED_BA_CACHE:
-                        _DAMPED_BA_CACHE.popitem(last=False)
-
-        h_dd_cav = np.ones(n, dtype=np.complex128)
-        if ch.acoustic.dd_cavity.enabled:
-            h_dd_cav, h_dd_mech = evaluate_dd_cavity_coupling(
-                freqs,
-                ch.acoustic.dd_cavity,
-                resonance_hz=ch.driver.resonance_hz,
-                q_factor=ch.driver.q_factor,
-                pkg_length_mm=ch.driver.pkg_length_mm,
-                env=project.environment,
-            )
-            omega_ch = 2.0 * np.pi * freqs
-            z_blocked = float(ch.driver.dc_resistance_ohm) + 1j * omega_ch * (float(ch.driver.inductance_mh) * 1e-3)
-            z_motional = z_d - z_blocked
-            z_d_coupled = z_blocked + z_motional * h_dd_mech
-            r_floor = 0.5 * float(ch.driver.dc_resistance_ohm)
-            z_d = np.maximum(np.real(z_d_coupled), r_floor) + 1j * np.imag(z_d_coupled)
-
-        h_elec, z_ch = evaluate_channel_circuit(freqs, z_d, ch.crossover)
-        h_vent = evaluate_vent_transfer(freqs, ch.acoustic.vent, env=project.environment) * h_dd_cav
+        grp = ch.acoustic.merge_group
+        merged = bool(grp) and grp != "Direct" and project.shared_nozzle.enabled
+        resp = _channel_response(freqs, freq_key, ch, project.environment, project.coupler, merged)
 
         polarity = -1.0 if ch.invert_polarity else 1.0
         gain_lin = 10.0 ** (float(ch.gain_offset_db) / 20.0)
-        p_elec_scaled = h_elec * h_vent * p_base * polarity * gain_lin
+        p_elec_scaled = resp.p_elec * polarity * gain_lin
 
-        y_total = y_total + 1.0 / np.where(np.abs(z_ch) > 1e-12, z_ch, 1e-12 + 0j)
-        channel_impedance_ohm[ch.id] = np.abs(z_ch)
-
-        grp = ch.acoustic.merge_group
-        if grp and grp != "Direct" and project.shared_nozzle.enabled:
-            abcd = build_branch_abcd(freqs, ch.acoustic, env=project.environment)
-            merge_groups.setdefault(grp, []).append((ch.id, abcd, p_elec_scaled))
-            h_solo = evaluate_acoustic_path(
-                freqs, ch.acoustic, coupler=project.coupler, env=project.environment,
-                driver_z_acoust_mks=z_src_acoust,
-            )
-            channel_acoustic_db[ch.id] = 20.0 * np.log10(np.maximum(np.abs(h_solo * h_vent), 1e-12))
+        y_total = y_total + resp.y_ch
+        if not residual_only:
+            # Copies keep callers from mutating the cached arrays
+            channel_impedance_ohm[ch.id] = resp.z_ch_abs.copy()
+            channel_acoustic_db[ch.id] = resp.acoustic_db.copy()
+        if merged:
+            merge_groups.setdefault(grp, []).append((ch.id, resp.branch_abcd, p_elec_scaled))
         else:
-            h_acoust = (
-                evaluate_acoustic_path(
-                    freqs, ch.acoustic, coupler=project.coupler, env=project.environment,
-                    driver_z_acoust_mks=z_src_acoust,
-                )
-                * h_vent
-            )
-            channel_acoustic_db[ch.id] = 20.0 * np.log10(np.maximum(np.abs(h_acoust), 1e-12))
-            per_channel_direct.append((ch.id, p_elec_scaled * h_acoust))
+            per_channel_direct.append((ch.id, p_elec_scaled * resp.h_acoust))
 
     # Effective source impedance = amp Zout + cable parasitic R + j*w*L
     omega = 2.0 * np.pi * freqs
@@ -360,7 +473,8 @@ def simulate_project(
         p_ch = h_src * p_ch_ideal * v_drive
         p_total = p_total + p_ch
         channel_pressure_complex[ch_id] = p_ch
-        channel_spl_db[ch_id] = 20.0 * np.log10(np.maximum(np.abs(p_ch), 1e-12))
+        if not residual_only:
+            channel_spl_db[ch_id] = 20.0 * np.log10(np.maximum(np.abs(p_ch), 1e-12))
 
     # Solve true N-branch acoustic Y-junctions for merged groups
     for grp, items in merge_groups.items():
@@ -374,18 +488,38 @@ def simulate_project(
         p_total = p_total + p_grp_total
         for ch_id, p_ch in zip(ids, contribs):
             channel_pressure_complex[ch_id] = p_ch
-            channel_spl_db[ch_id] = 20.0 * np.log10(np.maximum(np.abs(p_ch), 1e-12))
+            if not residual_only:
+                channel_spl_db[ch_id] = 20.0 * np.log10(np.maximum(np.abs(p_ch), 1e-12))
 
     total_spl_db = 20.0 * np.log10(np.maximum(np.abs(p_total), 1e-12))
-    phase_rad_unwrapped = np.unwrap(np.angle(p_total))
-    total_phase_deg = np.rad2deg(np.angle(p_total))
-    if n >= 2:
+    empty = np.zeros(0)
+    if residual_only and not need_group_delay:
+        total_group_delay_ms = empty
+    elif n >= 2:
+        phase_rad_unwrapped = np.unwrap(np.angle(p_total))
         dphi_df = np.gradient(phase_rad_unwrapped, freqs)
         total_group_delay_ms = (-dphi_df / (2.0 * np.pi)) * 1000.0
     else:
         total_group_delay_ms = np.zeros(n)
 
     total_z_mag = np.abs(z_total)
+    if residual_only:
+        return SimulationResult(
+            freqs=freqs,
+            total_spl_db=total_spl_db,
+            total_phase_deg=empty,
+            total_group_delay_ms=total_group_delay_ms,
+            total_impedance_ohm=total_z_mag,
+            total_impedance_phase_deg=empty,
+            channel_spl_db={},
+            channel_impedance_ohm={},
+            drive_voltage_vrms=v_drive,
+            min_impedance_ohm=float(np.min(total_z_mag)),
+            total_pressure_complex=p_total,
+            channel_pressure_complex=channel_pressure_complex,
+        )
+
+    total_phase_deg = np.rad2deg(np.angle(p_total))
     total_z_phase = np.rad2deg(np.angle(z_total))
 
     # Electrical drive telemetry

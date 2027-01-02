@@ -91,18 +91,17 @@ inline cdouble zk_viscous_factor_one(const cdouble z) {
     return (2.0 * f) * inv_z;
 }
 
-inline void tube_abcd_one(
+// Propagation constant and characteristic impedance. Depends on the bore radius but NOT its length,
+// so callers can reuse the (expensive) Bessel evaluation across length / damper changes.
+inline void tube_propagation_one(
     double freq,
-    double length_m,
     double radius_m,
     double area,
     double rho,
     double c,
     double mu,
-    cdouble& a,
-    cdouble& b,
-    cdouble& c_el,
-    cdouble& d) {
+    cdouble& gamma_prop,
+    cdouble& z_char) {
     const double omega = 2.0 * kPi * freq;
     const double s_v = radius_m * std::sqrt((rho * omega) / mu);
     const double s_t = s_v * std::sqrt(kPrandtl);
@@ -120,10 +119,19 @@ inline void tube_abcd_one(
     const cdouble y_per_m = cdouble(0.0, (omega * area) / (rho * c * c)) *
                             (cdouble(1.0, 0.0) + (kGamma - 1.0) * f_t);
 
-    const cdouble gamma_prop = std::sqrt(z_per_m * y_per_m);
+    gamma_prop = std::sqrt(z_per_m * y_per_m);
     const cdouble y_safe = (std::abs(y_per_m) > 1e-30) ? y_per_m : cdouble(1e-30, 0.0);
-    const cdouble z_char = std::sqrt(z_per_m / y_safe);
+    z_char = std::sqrt(z_per_m / y_safe);
+}
 
+inline void tube_abcd_from_propagation(
+    const cdouble gamma_prop,
+    const cdouble z_char,
+    double length_m,
+    cdouble& a,
+    cdouble& b,
+    cdouble& c_el,
+    cdouble& d) {
     cdouble gl = gamma_prop * length_m;
     const double gl_re = std::clamp(gl.real(), -60.0, 60.0);
     gl = cdouble(gl_re, gl.imag());
@@ -136,6 +144,23 @@ inline void tube_abcd_one(
     b = z_char * sh;
     c_el = sh / zc_safe;
     d = ch;
+}
+
+inline void tube_abcd_one(
+    double freq,
+    double length_m,
+    double radius_m,
+    double area,
+    double rho,
+    double c,
+    double mu,
+    cdouble& a,
+    cdouble& b,
+    cdouble& c_el,
+    cdouble& d) {
+    cdouble gamma_prop, z_char;
+    tube_propagation_one(freq, radius_m, area, rho, c, mu, gamma_prop, z_char);
+    tube_abcd_from_propagation(gamma_prop, z_char, length_m, a, b, c_el, d);
 }
 
 inline void matmul_abcd_inplace(
@@ -192,6 +217,106 @@ IEM_EXPORT void iem_tube_abcd(
         b_re[i] = b.real(); b_im[i] = b.imag();
         c_re[i] = c_el.real(); c_im[i] = c_el.imag();
         d_re[i] = d.real(); d_im[i] = d.imag();
+    }
+}
+
+// Length-independent tube propagation terms; outputs are interleaved complex128 arrays of size n.
+IEM_EXPORT void iem_tube_propagation(
+    int n,
+    const double* freqs,
+    double radius_m,
+    double rho,
+    double c,
+    double mu,
+    double* out_gamma,
+    double* out_zchar) {
+    const double area = kPi * radius_m * radius_m;
+    for (int i = 0; i < n; ++i) {
+        cdouble g, z;
+        tube_propagation_one(freqs[i], radius_m, area, rho, c, mu, g, z);
+        out_gamma[2 * i] = g.real(); out_gamma[2 * i + 1] = g.imag();
+        out_zchar[2 * i] = z.real(); out_zchar[2 * i + 1] = z.imag();
+    }
+}
+
+// Same model as iem_eval_branch_abcd, fed with precomputed per-segment propagation terms
+// (`gammas` / `zchars`: n_segs x n interleaved complex128). `out` is 4 x n interleaved (A, B, C, D).
+IEM_EXPORT void iem_eval_branch_abcd_prop(
+    int n,
+    const double* freqs,
+    int n_segs,
+    const double* seg_lens_m,
+    const double* seg_rads_m,
+    const double* gammas,
+    const double* zchars,
+    double damper_r_knowles,
+    double damper_pos_ratio,
+    double rho,
+    double* out) {
+    double total_len_m = 0.0;
+    for (int s = 0; s < n_segs; ++s) total_len_m += seg_lens_m[s];
+    const double damper_target_m = damper_pos_ratio * total_len_m;
+    const double r_mks = damper_r_knowles * kKnowlesToMks;
+
+    for (int i = 0; i < n; ++i) {
+        const double omega = 2.0 * kPi * freqs[i];
+        cdouble ma(1.0, 0.0), mb(0.0, 0.0), mc(0.0, 0.0), md(1.0, 0.0);
+        bool damper_inserted = (damper_r_knowles <= 0.0);
+        double accum_m = 0.0;
+        double prev_r = 0.0;
+
+        for (int s = 0; s < n_segs; ++s) {
+            const double rad_m = seg_rads_m[s];
+            const double area = kPi * rad_m * rad_m;
+            const int k = 2 * (s * n + i);
+            const cdouble g(gammas[k], gammas[k + 1]);
+            const cdouble zc(zchars[k], zchars[k + 1]);
+            cdouble ta, tb, tc, td;
+
+            if (s > 0) {
+                const double r_min = std::min(prev_r, rad_m);
+                const double r_max = std::max(prev_r, rad_m);
+                if (r_max > 1e-9 && std::abs(r_max - r_min) / r_max >= 0.03) {
+                    const double m_step = (8.0 * rho / (3.0 * kPi * kPi * r_min)) * (1.0 - r_min / r_max);
+                    series_z_inplace(ma, mb, mc, md, cdouble(0.0, omega * m_step));
+                }
+            }
+
+            const double seg_start = accum_m;
+            const double seg_end = accum_m + seg_lens_m[s];
+            if (!damper_inserted && seg_start <= damper_target_m && damper_target_m <= seg_end) {
+                const double pre_m = std::max(damper_target_m - seg_start, 0.0);
+                const double post_m = std::max(seg_end - damper_target_m, 0.0);
+                if (pre_m > 1e-7) {
+                    tube_abcd_from_propagation(g, zc, pre_m, ta, tb, tc, td);
+                    matmul_abcd_inplace(ma, mb, mc, md, ta, tb, tc, td);
+                }
+                const double m_mesh = (rho * 2.5e-5) / std::max(area, 1e-9);
+                series_z_inplace(ma, mb, mc, md, cdouble(r_mks, omega * m_mesh));
+                damper_inserted = true;
+                if (post_m > 1e-7) {
+                    tube_abcd_from_propagation(g, zc, post_m, ta, tb, tc, td);
+                    matmul_abcd_inplace(ma, mb, mc, md, ta, tb, tc, td);
+                }
+            } else {
+                tube_abcd_from_propagation(g, zc, seg_lens_m[s], ta, tb, tc, td);
+                matmul_abcd_inplace(ma, mb, mc, md, ta, tb, tc, td);
+            }
+            accum_m = seg_end;
+            prev_r = rad_m;
+        }
+
+        if (!damper_inserted) {
+            const double ref_r = (n_segs > 0) ? prev_r : 0.75e-3;
+            const double m_mesh = (rho * 2.5e-5) / std::max(kPi * ref_r * ref_r, 1e-9);
+            series_z_inplace(ma, mb, mc, md, cdouble(r_mks, omega * m_mesh));
+        }
+
+        const cdouble res[4] = {ma, mb, mc, md};
+        for (int e = 0; e < 4; ++e) {
+            out[2 * (e * n + i)] = res[e].real();
+            out[2 * (e * n + i) + 1] = res[e].imag();
+        }
     }
 }
 
@@ -1425,4 +1550,514 @@ IEM_EXPORT int iem_pick_mesh_plane(
     const Vec3d pn = v_normalize(n_acc, n_hit);
     out_normal[0] = pn.x; out_normal[1] = pn.y; out_normal[2] = pn.z;
     return patch_cnt;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batched layout cost for engine/layout_optimizer.py (mirrors LayoutModel.measure / cost)
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+constexpr int kBendPts = 15;
+constexpr int kNeckPts = 4;
+constexpr int kTubePts = kBendPts - 1 + kNeckPts;
+
+struct FieldView {
+    const float* v;
+    int nx, ny, nz;
+    const double* origin;
+    double h;
+
+    double sample(const double* p) const {
+        const int dims[3] = {nx, ny, nz};
+        int i[3];
+        double f[3];
+        double out2 = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            const double g = (p[a] - origin[a]) / h;
+            const double gi = std::min(std::max(g, 0.0), dims[a] - 1.001);
+            out2 += (g - gi) * (g - gi);
+            i[a] = static_cast<int>(gi);
+            f[a] = gi - i[a];
+        }
+        const float* q = v + (static_cast<std::size_t>(i[0]) * ny + i[1]) * nz + i[2];
+        const std::size_t sy = static_cast<std::size_t>(ny) * nz;
+        auto edge = [&](std::size_t o) { return q[o] + (static_cast<double>(q[o + 1]) - q[o]) * f[2]; };
+        const double e00 = edge(0), e01 = edge(nz), e10 = edge(sy), e11 = edge(sy + nz);
+        const double c0 = e00 + (e01 - e00) * f[1];
+        const double c1 = e10 + (e11 - e10) * f[1];
+        return c0 + (c1 - c0) * f[0] - (out2 > 0.0 ? std::sqrt(out2) * h : 0.0);
+    }
+};
+
+inline void unit3(double* a) {
+    const double n = std::max(std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), 1e-9);
+    a[0] /= n; a[1] /= n; a[2] /= n;
+}
+
+inline void cross3(const double* a, const double* b, double* o) {
+    o[0] = a[1] * b[2] - a[2] * b[1];
+    o[1] = a[2] * b[0] - a[0] * b[2];
+    o[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+// Row-major driver rotation; same construction as build_compact_driver_rotation
+void compact_rotation(const double* pos, const double* aim, const double* def_n, bool flat, const double* eul, double* r) {
+    double td[3] = {aim[0] - pos[0], aim[1] - pos[1], aim[2] - pos[2]};
+    const double norm = std::sqrt(td[0] * td[0] + td[1] * td[1] + td[2] * td[2]);
+    const double alpha = std::min(norm / 2.0, 1.0);
+    unit3(td);
+    double fwd[3];
+    for (int a = 0; a < 3; ++a) fwd[a] = td[a] * alpha + def_n[a] * (1.0 - alpha);
+    unit3(fwd);
+    double c0[3], c1[3], c2[3];
+    if (flat) {
+        const double xy = std::max(std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1]), 1e-9);
+        c2[0] = 0.22 * fwd[0] / xy; c2[1] = 0.22 * fwd[1] / xy; c2[2] = 1.0;
+        unit3(c2);
+        c0[0] = 0.0; c0[1] = -c2[2]; c0[2] = c2[1];
+        unit3(c0);
+        cross3(c2, c0, c1);
+    } else {
+        c0[0] = fwd[0]; c0[1] = fwd[1]; c0[2] = 0.12 * fwd[2];
+        unit3(c0);
+        c1[0] = -c0[1]; c1[1] = c0[0]; c1[2] = 0.0;
+        unit3(c1);
+        cross3(c0, c1, c2);
+    }
+    const double cx = std::cos(eul[0]), sx = std::sin(eul[0]);
+    const double cy = std::cos(eul[1]), sy = std::sin(eul[1]);
+    const double cz = std::cos(eul[2]), sz = std::sin(eul[2]);
+    const double e[9] = {
+        cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+        sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+        -sy, cy * sx, cy * cx,
+    };
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) r[3 * i + j] = c0[i] * e[j] + c1[i] * e[3 + j] + c2[i] * e[6 + j];
+}
+
+// Signed SAT separation of two oriented boxes: gap if positive, penetration depth if negative
+double box_separation(const double* ca, const double* ra, const double* ha, const double* cb, const double* rb, const double* hb) {
+    const double d[3] = {cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]};
+    double r[3][3], ar[3][3], t[3];
+    for (int i = 0; i < 3; ++i) {
+        t[i] = ra[i] * d[0] + ra[3 + i] * d[1] + ra[6 + i] * d[2];
+        for (int j = 0; j < 3; ++j) {
+            r[i][j] = ra[i] * rb[j] + ra[3 + i] * rb[3 + j] + ra[6 + i] * rb[6 + j];
+            ar[i][j] = std::abs(r[i][j]);
+        }
+    }
+    double sep = -1e300;
+    for (int i = 0; i < 3; ++i)
+        sep = std::max(sep, std::abs(t[i]) - ha[i] - (ar[i][0] * hb[0] + ar[i][1] * hb[1] + ar[i][2] * hb[2]));
+    for (int j = 0; j < 3; ++j)
+        sep = std::max(sep, std::abs(r[0][j] * t[0] + r[1][j] * t[1] + r[2][j] * t[2]) - hb[j]
+                                - (ar[0][j] * ha[0] + ar[1][j] * ha[1] + ar[2][j] * ha[2]));
+    for (int i = 0; i < 3; ++i) {
+        const int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
+        for (int j = 0; j < 3; ++j) {
+            const int j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+            const double len = std::sqrt(std::max(1.0 - r[i][j] * r[i][j], 0.0));
+            if (len <= 1e-3) continue;
+            const double reach = ha[i1] * ar[i2][j] + ha[i2] * ar[i1][j] + hb[j1] * ar[i][j2] + hb[j2] * ar[i][j1];
+            sep = std::max(sep, (std::abs(t[i2] * r[i1][j] - t[i1] * r[i2][j]) - reach) / len);
+        }
+    }
+    return sep;
+}
+
+inline double clearance_penalty(double val, double lo, double pref) {
+    const double hard = std::max(lo + 0.03 - val, 0.0);
+    const double soft = std::max(pref - val, 0.0);
+    return 14.0 * hard + 10.0 * hard * hard + 1.2 * soft * soft;
+}
+
+}  // namespace
+
+// pts: 4 doubles per surface sample {x, y, z in the driver frame, weight}
+// drv_d: 12 doubles per driver {half L, W, H, spout offset, own tube radius, radius factor,
+//                               target bore (<0 = none), role weight, reserved x4}
+// drv_i: 3 ints per driver {flat, port group, 1 if it has a sound tube}
+// port_d: 6 doubles per port {x, y, z, radius, dir u, dir v}
+// pair_i / pair_d: box index pairs with an additive allowance (bonded clusters)
+// glob_d: nozzle[3], nozzle dir[3], nu[3], nv[3], default normal[3], tolerances[8]
+IEM_EXPORT void iem_layout_cost(
+    int batch, int n_drv, const double* pos, const double* euler,
+    const float* field, const int* field_dims, const double* field_origin, double voxel,
+    int n_pts, const int* pt_drv, const double* pts,
+    int n_box, const int* box_drv, const double* box_c, const double* box_h,
+    int n_pair, const int* pair_i, const double* pair_d,
+    const double* drv_d, const int* drv_i,
+    int n_groups, const double* port_d,
+    int n_perm, const int* perms,
+    const double* glob_d,
+    double* out_cost
+) {
+    const FieldView fv{field, field_dims[0], field_dims[1], field_dims[2], field_origin, voxel};
+    const double* nozzle = glob_d;
+    const double* ndir = glob_d + 3;
+    const double* nu = glob_d + 6;
+    const double* nv = glob_d + 9;
+    const double* def_n = glob_d + 12;
+    const double* tol = glob_d + 15;
+
+    double bez[kBendPts][4];
+    for (int k = 0; k < kBendPts; ++k) {
+        const double t = static_cast<double>(k) / (kBendPts - 1), o = 1.0 - t;
+        bez[k][0] = o * o * o; bez[k][1] = 3.0 * o * o * t; bez[k][2] = 3.0 * o * t * t; bez[k][3] = t * t * t;
+    }
+    std::vector<double> rot(9 * n_drv), ctr(3 * n_box), gcost(n_groups * n_groups), gctr(3 * n_groups);
+    std::vector<double> tube(3 * kTubePts * n_drv), tube_r(n_drv);
+    std::vector<int> gcount(n_groups), port_of(n_groups), used(n_groups);
+
+    auto norm3 = [](const double* h) { return std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]); };
+    auto dist2 = [](const double* x, const double* y) {
+        return (x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]);
+    };
+    std::vector<double> box_r(n_box), pkg_r(n_drv);
+    for (int k = 0; k < n_box; ++k) box_r[k] = norm3(box_h + 3 * k);
+    for (int i = 0; i < n_drv; ++i) pkg_r[i] = norm3(drv_d + 12 * i);
+    const double tube_far = std::max(tol[7], tol[6] + 0.03);
+
+    for (int b = 0; b < batch; ++b) {
+        const double* p = pos + 3 * n_drv * b;
+        const double* e = euler + 3 * n_drv * b;
+        double cost = 0.0;
+
+        if (n_groups > 0) {
+            std::fill(gctr.begin(), gctr.end(), 0.0);
+            std::fill(gcount.begin(), gcount.end(), 0);
+            for (int i = 0; i < n_drv; ++i) {
+                const int g = drv_i[3 * i + 1];
+                if (g < 0) continue;
+                for (int a = 0; a < 3; ++a) gctr[3 * g + a] += p[3 * i + a];
+                ++gcount[g];
+            }
+            for (int g = 0; g < n_groups; ++g) {
+                double uv[2] = {0.0, 0.0};
+                for (int a = 0; a < 3; ++a) {
+                    const double d = gctr[3 * g + a] / gcount[g] - nozzle[a];
+                    uv[0] += d * nu[a];
+                    uv[1] += d * nv[a];
+                }
+                const double n = std::max(std::sqrt(uv[0] * uv[0] + uv[1] * uv[1]), 1e-3);
+                for (int q = 0; q < n_groups; ++q) {
+                    const double du = uv[0] / n - port_d[6 * q + 4], dv = uv[1] / n - port_d[6 * q + 5];
+                    gcost[g * n_groups + q] = du * du + dv * dv;
+                }
+            }
+            if (n_perm > 0) {
+                double best = 1e300;
+                int bi = 0;
+                for (int k = 0; k < n_perm; ++k) {
+                    double s = 0.0;
+                    for (int g = 0; g < n_groups; ++g) s += gcost[g * n_groups + perms[k * n_groups + g]];
+                    if (s < best - 1e-12) { best = s; bi = k; }
+                }
+                for (int g = 0; g < n_groups; ++g) port_of[g] = perms[bi * n_groups + g];
+            } else {
+                std::fill(used.begin(), used.end(), 0);
+                for (int g = 0; g < n_groups; ++g) {
+                    int bq = -1;
+                    for (int q = 0; q < n_groups; ++q)
+                        if (!used[q] && (bq < 0 || gcost[g * n_groups + q] < gcost[g * n_groups + bq])) bq = q;
+                    used[bq] = 1;
+                    port_of[g] = bq;
+                }
+            }
+        }
+
+        for (int i = 0; i < n_drv; ++i) {
+            const double* aim = drv_i[3 * i + 2] ? port_d + 6 * port_of[drv_i[3 * i + 1]] : nozzle;
+            compact_rotation(p + 3 * i, aim, def_n, drv_i[3 * i] != 0, e + 3 * i, &rot[9 * i]);
+        }
+        auto to_world = [&](int d, const double* l, double* w) {
+            const double* r = &rot[9 * d];
+            for (int a = 0; a < 3; ++a) w[a] = p[3 * d + a] + r[3 * a] * l[0] + r[3 * a + 1] * l[1] + r[3 * a + 2] * l[2];
+        };
+
+        double w[3];
+        for (int k = 0; k < n_pts; ++k) {
+            to_world(pt_drv[k], pts + 4 * k, w);
+            cost += pts[4 * k + 3] * clearance_penalty(fv.sample(w), tol[0], tol[1]);
+        }
+        for (int k = 0; k < n_box; ++k) to_world(box_drv[k], box_c + 3 * k, &ctr[3 * k]);
+        for (int k = 0; k < n_pair; ++k) {
+            const int x = pair_i[2 * k], y = pair_i[2 * k + 1];
+            // Bounding spheres far enough apart: the penalty is exactly zero
+            const double reach = box_r[x] + box_r[y] + std::max(tol[3], tol[2] + 0.03) - pair_d[k];
+            if (reach < 0.0 || dist2(&ctr[3 * x], &ctr[3 * y]) > reach * reach) continue;
+            const double sep = box_separation(&ctr[3 * x], &rot[9 * box_drv[x]], box_h + 3 * x,
+                                              &ctr[3 * y], &rot[9 * box_drv[y]], box_h + 3 * y);
+            cost += 1.6 * clearance_penalty(sep + pair_d[k], tol[2], tol[3]);
+        }
+
+        for (int i = 0; i < n_drv; ++i) {
+            if (!drv_i[3 * i + 2]) continue;
+            const double* dd = drv_d + 12 * i;
+            const double* port = port_d + 6 * port_of[drv_i[3 * i + 1]];
+            const double* r = &rot[9 * i];
+            const int col = drv_i[3 * i] ? 2 : 0;
+            const double ax[3] = {r[col], r[3 + col], r[6 + col]};
+            double* T = &tube[3 * kTubePts * i];
+            double p0[3], p1[3], p2[3], th[3], end[3];
+            double d2 = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                p0[a] = p[3 * i + a] + ax[a] * (dd[3] - 0.35);
+                end[a] = port[a] - 0.28 * ndir[a];
+                d2 += (end[a] - p0[a]) * (end[a] - p0[a]);
+            }
+            const double neck = std::clamp(std::sqrt(d2) * 0.34, 2.0, 3.9);
+            double s2 = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                th[a] = end[a] - ndir[a] * neck;
+                s2 += (th[a] - p0[a]) * (th[a] - p0[a]);
+            }
+            const double seg = std::sqrt(s2);
+            for (int a = 0; a < 3; ++a) {
+                p1[a] = p0[a] + ax[a] * std::clamp(seg * 0.26, 0.8, 2.6);
+                p2[a] = th[a] - ndir[a] * std::clamp(seg * 0.44, 1.0, 4.8);
+            }
+            for (int k = 0; k < kBendPts; ++k)
+                for (int a = 0; a < 3; ++a)
+                    T[3 * k + a] = bez[k][0] * p0[a] + bez[k][1] * p1[a] + bez[k][2] * p2[a] + bez[k][3] * th[a];
+            for (int k = 1; k < kNeckPts; ++k) {
+                const double t = static_cast<double>(k) / (kNeckPts - 1);
+                for (int a = 0; a < 3; ++a) T[3 * (kBendPts - 1 + k) + a] = th[a] * (1.0 - t) + end[a] * t;
+            }
+            const double tr = std::min(dd[4], port[3]) * dd[5];
+            tube_r[i] = tr;
+
+            double wall = 1e300, length = 0.0, bend = 0.0, prev_len = 0.0, prev[3] = {0.0, 0.0, 0.0};
+            for (int k = 0; k < kBendPts - 1; ++k) wall = std::min(wall, fv.sample(T + 3 * k));
+            for (int k = 0; k + 1 < kTubePts; ++k) {
+                const double s[3] = {T[3 * k + 3] - T[3 * k], T[3 * k + 4] - T[3 * k + 1], T[3 * k + 5] - T[3 * k + 2]};
+                const double sl = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+                length += sl;
+                if (k > 0 && k < kBendPts - 1) {
+                    const double c = (s[0] * prev[0] + s[1] * prev[1] + s[2] * prev[2]) / std::max(sl * prev_len, 1e-9);
+                    const double step = std::max(0.5 * (sl + prev_len), 1e-3);
+                    // c >= cos(0.5 * step) means no kink penalty: skip the acos (Taylor upper bound of cos)
+                    const double x2 = 0.25 * step * step;
+                    if (c < 1.0 - 0.5 * x2 + x2 * x2 / 24.0)
+                        bend = std::max(bend, std::acos(std::clamp(c, -1.0, 1.0)) / step);
+                }
+                prev_len = sl;
+                prev[0] = s[0]; prev[1] = s[1]; prev[2] = s[2];
+            }
+            cost += clearance_penalty(wall - tr, tol[4], tol[5]);
+            const double kink = std::max(bend - 0.5, 0.0);
+            cost += 4.0 * kink * kink;
+            if (dd[6] >= 0.0) {
+                const double err = std::abs(length - dd[6]);
+                cost += 0.6 * std::min(err * err, 2.0 * err);
+            } else {
+                cost += 0.45 * dd[7] * length;
+            }
+
+            // Bounding sphere of the tube centreline, used to skip bodies with a zero penalty
+            double mid[3], tube_reach = 0.0;
+            for (int a = 0; a < 3; ++a) mid[a] = 0.5 * (T[a] + T[3 * (kTubePts - 1) + a]);
+            for (int q = 0; q < kTubePts; ++q) tube_reach = std::max(tube_reach, dist2(T + 3 * q, mid));
+            tube_reach = std::sqrt(tube_reach) + tr + tube_far;
+
+            // Tube vs real oriented bodies
+            for (int k = 0; k < n_box; ++k) {
+                const double* rb = &rot[9 * box_drv[k]];
+                const double* h = box_h + 3 * k;
+                const double rk = tube_reach + box_r[k];
+                if (dist2(&ctr[3 * k], mid) > rk * rk) continue;
+                double best = 1e300;
+                for (int q = (box_drv[k] == i ? 4 : 1); q < kTubePts - 1; ++q) {
+                    const double d[3] = {T[3 * q] - ctr[3 * k], T[3 * q + 1] - ctr[3 * k + 1], T[3 * q + 2] - ctr[3 * k + 2]};
+                    double o2 = 0.0, in = -1e300;
+                    for (int j = 0; j < 3; ++j) {
+                        const double l = std::abs(d[0] * rb[j] + d[1] * rb[3 + j] + d[2] * rb[6 + j]) - h[j];
+                        const double m = std::max(l, 0.0);
+                        o2 += m * m;
+                        in = std::max(in, l);
+                    }
+                    best = std::min(best, std::sqrt(o2) + std::min(in, 0.0));
+                }
+                cost += clearance_penalty(best - tr, tol[6], tol[7]);
+            }
+            // Tube vs the axis-aligned boxes used by audit / rendering to trigger detours
+            for (int j = 0; j < n_drv; ++j) {
+                if (j == i) continue;
+                const double rj = tube_reach + pkg_r[j] + 0.09;
+                if (dist2(p + 3 * j, mid) > rj * rj) continue;
+                double h[3] = {drv_d[12 * j], drv_d[12 * j + 1], drv_d[12 * j + 2]};
+                constexpr double kDeg = 57.295779513082320876;
+                const double roll = std::fmod(std::abs(e[3 * j] * kDeg), 180.0);
+                const double yaw = std::fmod(std::abs(e[3 * j + 2] * kDeg), 180.0);
+                if (roll >= 45.0 && roll <= 135.0) std::swap(h[1], h[2]);
+                if (yaw >= 45.0 && yaw <= 135.0) std::swap(h[0], h[1]);
+                double best = 1e300;
+                for (int q = 1; q < kTubePts - 1; ++q) {
+                    double o2 = 0.0;
+                    for (int a = 0; a < 3; ++a) {
+                        const double m = std::max(std::abs(T[3 * q + a] - p[3 * j + a]) - h[a], 0.0);
+                        o2 += m * m;
+                    }
+                    best = std::min(best, o2);
+                }
+                cost += clearance_penalty(std::sqrt(best) - tr - 0.09, tol[6], tol[7]);
+            }
+            // Tube vs earlier tubes of other ports
+            for (int j = 0; j < i; ++j) {
+                if (!drv_i[3 * j + 2] || drv_i[3 * j + 1] == drv_i[3 * i + 1]) continue;
+                const double* U = &tube[3 * kTubePts * j];
+                double best = 1e300;
+                for (int q = 1; q < kBendPts; ++q)
+                    for (int s = 1; s < kBendPts; ++s) {
+                        const double dx = T[3 * q] - U[3 * s], dy = T[3 * q + 1] - U[3 * s + 1], dz = T[3 * q + 2] - U[3 * s + 2];
+                        best = std::min(best, dx * dx + dy * dy + dz * dz);
+                    }
+                cost += clearance_penalty(std::sqrt(best) - tr - tube_r[j], tol[6], tol[7]);
+            }
+        }
+        out_cost[b] = cost;
+    }
+}
+
+namespace {
+
+// Deterministic on every platform (std:: distributions are implementation-defined)
+struct Rng {
+    std::uint64_t s;
+    explicit Rng(std::uint64_t seed) : s(seed) {}
+    std::uint64_t next() {
+        std::uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    double uniform() { return static_cast<double>(next() >> 11) * 0x1.0p-53; }
+    int below(int n) { return std::min(static_cast<int>(uniform() * n), n - 1); }
+    double normal() {
+        const double u = 1.0 - uniform();
+        return std::sqrt(-2.0 * std::log(u)) * std::cos(6.283185307179586 * uniform());
+    }
+};
+
+}  // namespace
+
+// Simulated annealing over unit poses (one unit = one driver or one bonded cluster).
+// Iterations before `dense_from` use the coarse surface samples, the rest the dense ones.
+// upos / ueul: (chains, units, 3) start poses in, best poses of every chain out.
+// unit_i: 2 ints per unit {1 if round about its own axis, 1 if the lead driver is flat}
+// mem_i: 2 ints per driver {unit, cluster axis column}; mem_off: offset of each driver on that axis
+IEM_EXPORT void iem_layout_anneal(
+    int chains, int n_unit, double* upos, double* ueul, double* out_cost,
+    int iterations, int dense_from, std::uint64_t seed,
+    const int* unit_i, const int* mem_i, const double* mem_off,
+    int n_coarse, const int* coarse_drv, const double* coarse_pts,
+    int n_drv,
+    const float* field, const int* field_dims, const double* field_origin, double voxel,
+    int n_pts, const int* pt_drv, const double* pts,
+    int n_box, const int* box_drv, const double* box_c, const double* box_h,
+    int n_pair, const int* pair_i, const double* pair_d,
+    const double* drv_d, const int* drv_i,
+    int n_groups, const double* port_d,
+    int n_perm, const int* perms,
+    const double* glob_d
+) {
+    const std::size_t us = 3 * static_cast<std::size_t>(n_unit), total = us * chains;
+    std::vector<double> dpos(3 * n_drv * chains), deul(3 * n_drv * chains), cost(chains);
+    auto evaluate = [&](const std::vector<double>& up, const std::vector<double>& ue, bool coarse) {
+        for (int c = 0; c < chains; ++c) {
+            for (int i = 0; i < n_drv; ++i) {
+                const int u = mem_i[2 * i];
+                const double* p = &up[us * c + 3 * u];
+                const double* e = &ue[us * c + 3 * u];
+                double* dp = &dpos[3 * (n_drv * c + i)];
+                std::copy(p, p + 3, dp);
+                std::copy(e, e + 3, &deul[3 * (n_drv * c + i)]);
+                if (mem_off[i] != 0.0) {
+                    double r[9];
+                    compact_rotation(p, glob_d, glob_d + 12, unit_i[2 * u + 1] != 0, e, r);
+                    for (int a = 0; a < 3; ++a) dp[a] += r[3 * a + mem_i[2 * i + 1]] * mem_off[i];
+                }
+            }
+        }
+        iem_layout_cost(chains, n_drv, dpos.data(), deul.data(), field, field_dims, field_origin, voxel,
+                        coarse ? n_coarse : n_pts, coarse ? coarse_drv : pt_drv, coarse ? coarse_pts : pts, n_box, box_drv, box_c, box_h, n_pair, pair_i, pair_d,
+                        drv_d, drv_i, n_groups, port_d, n_perm, perms, glob_d, cost.data());
+    };
+
+    Rng rng(seed);
+    std::vector<double> cp(upos, upos + total), ce(ueul, ueul + total);
+    evaluate(cp, ce, dense_from > 0);
+    std::vector<double> cur(cost), best(cost), bp(cp), be(ce), p(cp), e(ce);
+    std::vector<int> order(chains);
+    constexpr double kQuarter = 1.5707963267948966;
+    const int restart = std::max(iterations / 5, 1);
+    auto copy_row = [&](const std::vector<double>& from, int i, std::vector<double>& to, int j) {
+        std::copy(from.begin() + us * i, from.begin() + us * (i + 1), to.begin() + us * j);
+    };
+
+    for (int it = 0; it < iterations; ++it) {
+        const double frac = static_cast<double>(it) / std::max(iterations - 1, 1);
+        if (it && it == dense_from) {
+            // Basins are chosen; from here on judge every chain with the dense body samples
+            cp = bp;
+            ce = be;
+            evaluate(cp, ce, false);
+            cur = best = cost;
+        }
+        const double temp = 6.0 * std::pow(0.012, frac);
+        const double step = 3.2 * std::pow(0.02, frac) + 0.03;
+        if (it && it % restart == 0) {
+            // Restart the weakest half from the strongest so effort goes to promising basins
+            for (int c = 0; c < chains; ++c) order[c] = c;
+            std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return best[x] < best[y]; });
+            const int half = chains / 2;
+            const int pool = std::max((chains - half) / (1 + static_cast<int>(4 * frac)), 1);
+            for (int c = chains - half; c < chains; ++c) {
+                const int src = order[rng.below(pool)], dst = order[c];
+                copy_row(bp, src, cp, dst);
+                copy_row(be, src, ce, dst);
+                cur[dst] = best[src];
+            }
+        }
+        p = cp;
+        e = ce;
+        for (int c = 0; c < chains; ++c) {
+            double* cpv = &p[us * c];
+            double* cev = &e[us * c];
+            const int k = rng.below(n_unit);
+            for (int a = 0; a < 3; ++a) cpv[3 * k + a] += step * rng.normal();
+            const double kind = rng.uniform();
+            if (kind < 0.45) {
+                for (int a = 0; a < 3; ++a) cev[3 * k + a] += (0.10 * step + 0.01) * rng.normal();
+            } else if (frac < 0.6 && kind < 0.53) {
+                const int a = rng.below(3);
+                cev[3 * k + a] += rng.uniform() < 0.5 ? -kQuarter : kQuarter;
+            } else if (frac < 0.6 && kind < 0.62 && n_unit > 1) {
+                const int k2 = (k + 1 + rng.below(n_unit - 1)) % n_unit;
+                for (int a = 0; a < 3; ++a) {
+                    cpv[3 * k + a] = cp[us * c + 3 * k2 + a];
+                    cpv[3 * k2 + a] = cp[us * c + 3 * k + a];
+                }
+            }
+            if (unit_i[2 * k]) cev[3 * k + 2] = 0.0;
+        }
+        evaluate(p, e, it < dense_from);
+        for (int c = 0; c < chains; ++c) {
+            const double u = rng.uniform();
+            if (cost[c] < cur[c] || u < std::exp(std::max((cur[c] - cost[c]) / temp, -50.0))) {
+                copy_row(p, c, cp, c);
+                copy_row(e, c, ce, c);
+                cur[c] = cost[c];
+                if (cur[c] < best[c]) {
+                    best[c] = cur[c];
+                    copy_row(cp, c, bp, c);
+                    copy_row(ce, c, be, c);
+                }
+            }
+        }
+    }
+    std::copy(bp.begin(), bp.end(), upos);
+    std::copy(be.begin(), be.end(), ueul);
+    std::copy(best.begin(), best.end(), out_cost);
 }

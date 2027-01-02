@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "native" / "iem_fast_core.cpp"
-OUT = ROOT / "src" / "iem_designer" / "engine" / ("_iem_fast_core_v6.dll" if sys.platform == "win32" else "_iem_fast_core_v6.so")
+OUT = ROOT / "src" / "iem_designer" / "engine" / ("_iem_fast_core_v7.dll" if sys.platform == "win32" else "_iem_fast_core_v7.so")
 
 
 def main() -> None:

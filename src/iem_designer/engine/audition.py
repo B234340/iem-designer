@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Union
 
 import numpy as np
-from scipy.signal import fftconvolve, hilbert
 
 try:
     import winsound  # Windows stdlib audio playback
@@ -35,6 +34,8 @@ def design_minimum_phase_fir(
     # Mirror spectrum for real-valued impulse response
     full_db = np.concatenate([mag_db, mag_db[-2:0:-1]])
     ln_mag = full_db * (np.log(10.0) / 20.0)
+    from scipy.signal import hilbert  # deferred: slow to import at app startup
+
     min_phase = -np.imag(hilbert(ln_mag))
     h_spec = np.exp(ln_mag + 1j * min_phase)
 
@@ -123,6 +124,8 @@ def render_audition_wav(
     target.parent.mkdir(parents=True, exist_ok=True)
     sig = np.asarray(audio, dtype=float)
     if fir is not None and len(fir) > 0:
+        from scipy.signal import fftconvolve
+
         sig = fftconvolve(sig, fir, mode="full")[: len(sig)]
     peak = float(np.max(np.abs(sig)))
     if peak > 1e-12:

@@ -5,7 +5,6 @@ import threading
 from typing import Callable, Iterable, Optional
 
 import numpy as np
-from scipy.optimize import least_squares
 
 from iem_designer.data.targets import get_target_curve
 from iem_designer.models.project import IEMProject
@@ -58,6 +57,8 @@ def optimize_crossover_to_target(
     Uses bounded nonlinear least squares (`scipy.optimize.least_squares`) in log-space
     for passive components across 40 Hz - 16 kHz, with optional >2 kHz peak weighting.
     """
+    from scipy.optimize import least_squares
+
     _check_cancel(cancel_event)
     if progress_cb is not None:
         progress_cb("クロスオーバー最適化を計算中...")
@@ -161,7 +162,7 @@ def optimize_crossover_to_target(
     def _residuals(x: np.ndarray) -> np.ndarray:
         _check_cancel(cancel_event)
         _apply_vector(x, work)
-        res = simulate_project(work, freqs=freqs)
+        res = simulate_project(work, freqs=freqs, residual_only=True, need_group_delay=phase_coherence_focus)
         vec = build_hf_peak_aware_residuals(
             freqs, res.total_spl_db, target_db, target_peaks, high_freq_focus=high_freq_focus
         )
